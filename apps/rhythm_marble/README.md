@@ -25,13 +25,19 @@ producer, so it needs a host drawing target before simulation is meaningful.
 A stationary rim arc carries 48 needles that reach inward toward the centre as the
 music plays, and the ball bounces on those needles themselves: the wall is the
 capsule the renderer draws, so the surface moves and the bounce direction is not
-predictable from the song. The needles stand on a rail ring set 9 px inside the arc,
+predictable from the song. The needles stand on a rail ring set 7 px inside the arc,
 and the ball rides that rail too, so the band between the two rings runs the whole
 way round and the comb reads as a layer resting on the rim rather than as teeth cut
-into it. The rail is drawn thicker (6 px against the rim's 3.2) and brighter than
-the rim, because the rail, not the rim, is the surface the ball is caught by: with
-both rings at the rim's weight the player could only read the catch area off the
-needles. The field fills
+into it.
+
+A catch only counts inside the fan, so the field spends its colour on exactly one
+thing: which stretch of the rim is live. The rail is drawn at background weight, the
+rim's full circle is a dim track showing the range the arc can travel over, and the
+fan's own span is the only bright mark: wider than the track, glowing, fading out
+over 7 degrees at both ends. The rest is dark on purpose. A lit rail buried the quiet
+blue needles, and a uniformly bright rim said every part of the circle was live.
+
+The field fills
 the whole 480x480 panel: there is no label strip, no score and no player chrome.
 Audio comes from a built-in 120 BPM synth, so the app makes sound with no assets
 and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`.

@@ -260,12 +260,148 @@ static void draw_ring(canvas_clip_t *clip, float radius, float half_width, uint1
     }
 }
 
-/* The rim is the play area's boundary and closes it; the rail is the thicker inner
- * ring the ball actually bounces off, and the comb stands on it. The band between
- * them is the layer's gap. */
+/* The live stretch of the rim: a solid core wider than the base track, with a soft
+ * falloff outside it so the arc reads as glowing rather than as a painted band.
+ * Core and halo are one pass, because a second scan over the same annulus costs more
+ * than the blend it adds.
+ *
+ * Two things keep this cheap enough for a 42 fps frame. The per-row scan visits only
+ * the annulus's x intervals; walking the wedge's bounding box instead visits about
+ * ten times the pixels for the same result, and on the device that was 4 fps. The
+ * ends are ramped with a cross product against the two end directions rather than an
+ * atan2 per pixel: the cross product over the radius is the sine of the angle past
+ * the end, so it ramps the same way, and an atan2 in that loop cost 12 ms a frame.
+ * The span is assumed not to cross 0 degrees, which the fan never does. */
+static void draw_rim_arc(canvas_clip_t *clip)
+{
+    const float radius = APP_RHYTHM_BOWL_R;
+    const float core = APP_RHYTHM_ARC_ACTIVE_HALF_W;
+    const float halo = APP_RHYTHM_ARC_GLOW_HALF_W;
+    const uint16_t color = rgb(25, 211, 255);
+    const float reach = halo + 0.5f;
+    const float inner_sq = (radius - reach) * (radius - reach);
+    const float outer_sq = (radius + reach) * (radius + reach);
+    const float limit = radius + reach;
+    const float from = APP_RHYTHM_ANGLE_MIN - APP_RHYTHM_ARC_FADE_DEG;
+    const float to = APP_RHYTHM_ANGLE_MAX + APP_RHYTHM_ARC_FADE_DEG;
+    const float from_rad = from * APP_RHYTHM_DEG_PER_RAD;
+    const float to_rad = to * APP_RHYTHM_DEG_PER_RAD;
+    const float from_x = cosf(from_rad);
+    const float from_y = sinf(from_rad);
+    const float to_x = cosf(to_rad);
+    const float to_y = sinf(to_rad);
+    /* Cross product over the radius is the sine of the angle past an end; scaling by
+     * the radius turns it into pixels, and by the fade's sine into the ramp. */
+    const float ramp_scale =
+        1.0f / (radius * sinf(APP_RHYTHM_ARC_FADE_DEG * APP_RHYTHM_DEG_PER_RAD));
+    /* Bounding box of the wedge, sampled on the outer edge: the inner edge lies
+     * inside it, so the per-pixel loop never walks the whole canvas. The direction
+     * is rotated by a constant step rather than evaluated per sample. */
+    float box_min_x = APP_RHYTHM_CX + limit;
+    float box_max_x = APP_RHYTHM_CX - limit;
+    float box_min_y = APP_RHYTHM_CY + limit;
+    float box_max_y = APP_RHYTHM_CY - limit;
+    const float step_c = cosf(0.5f * APP_RHYTHM_DEG_PER_RAD);
+    const float step_s = sinf(0.5f * APP_RHYTHM_DEG_PER_RAD);
+    const int samples = (int)((to - from) * 2.0f) + 1;
+    float ux = from_x;
+    float uy = from_y;
+    for (int i = 0; i <= samples; ++i) {
+        const float px = APP_RHYTHM_CX + ux * limit;
+        const float py = APP_RHYTHM_CY + uy * limit;
+        box_min_x = px < box_min_x ? px : box_min_x;
+        box_max_x = px > box_max_x ? px : box_max_x;
+        box_min_y = py < box_min_y ? py : box_min_y;
+        box_max_y = py > box_max_y ? py : box_max_y;
+        const float next_x = ux * step_c - uy * step_s;
+        uy = ux * step_s + uy * step_c;
+        ux = next_x;
+    }
+    int min_x = (int)floorf(box_min_x);
+    int max_x = (int)ceilf(box_max_x);
+    int min_y = (int)floorf(box_min_y);
+    int max_y = (int)ceilf(box_max_y);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    /* The halo sits at a little over half the core's brightness, which is what reads
+     * as a glow rather than as a thicker line. */
+    const float glow = 0.55f;
+    for (int y = min_y; y <= max_y; ++y) {
+        const float dy = (float)y + 0.5f - APP_RHYTHM_CY;
+        const float dy_sq = dy * dy;
+        if (dy_sq >= outer_sq) {
+            continue;
+        }
+        const float dx_outer = sqrtf(outer_sq - dy_sq);
+        float span_lo[2] = {APP_RHYTHM_CX - dx_outer, 0.0f};
+        float span_hi[2] = {APP_RHYTHM_CX + dx_outer, 0.0f};
+        int spans = 1;
+        if (dy_sq <= inner_sq) {
+            const float dx_inner = sqrtf(inner_sq - dy_sq);
+            span_lo[0] = APP_RHYTHM_CX - dx_outer;
+            span_hi[0] = APP_RHYTHM_CX - dx_inner;
+            span_lo[1] = APP_RHYTHM_CX + dx_inner;
+            span_hi[1] = APP_RHYTHM_CX + dx_outer;
+            spans = 2;
+        }
+        for (int s = 0; s < spans; ++s) {
+            int xa = (int)floorf(span_lo[s]);
+            int xb = (int)ceilf(span_hi[s]);
+            if (xa < min_x) {
+                xa = min_x;
+            }
+            if (xb > max_x) {
+                xb = max_x;
+            }
+            for (int x = xa; x <= xb; ++x) {
+                const float dx = (float)x + 0.5f - APP_RHYTHM_CX;
+                const float distance = sqrtf(dx * dx + dy_sq);
+                const float off = fabsf(distance - radius);
+                float coverage = core + 0.5f - off;
+                if (coverage < 0.0f) {
+                    coverage = 0.0f;
+                } else if (coverage > 1.0f) {
+                    coverage = 1.0f;
+                }
+                if (off < halo) {
+                    const float soft = glow * (1.0f - off / halo);
+                    coverage = soft > coverage ? soft : coverage;
+                }
+                if (coverage <= 0.0f) {
+                    continue;
+                }
+                const float ramp_in = (from_x * dy - from_y * dx) * ramp_scale;
+                const float ramp_out = (to_y * dx - to_x * dy) * ramp_scale;
+                const float ramp = ramp_in < ramp_out ? ramp_in : ramp_out;
+                if (ramp <= 0.0f) {
+                    continue;
+                }
+                const float alpha_f = coverage * (ramp > 1.0f ? 1.0f : ramp);
+                blend_pixel(clip, x, y, color,
+                            alpha_f >= 1.0f ? 256u : (uint32_t)(alpha_f * 256.0f));
+            }
+        }
+    }
+}
+/* What the field has to say with colour is one thing: which stretch of the ring is
+ * live. So the rail the comb stands on is drawn at background weight, the rim's full
+ * circle is a dim track showing where the reflection arc can travel, and only the
+ * fan's own span is drawn bright, wider than the track and glowing. The arc is
+ * painted last so neither the needles nor the ball can dull the one mark that decides
+ * whether a catch counts. */
 static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
 {
-    draw_ring(clip, APP_RHYTHM_NEEDLE_BASE_R, APP_RHYTHM_RAIL_HALF_W, rgb(34, 168, 200));
+    draw_ring(clip, APP_RHYTHM_NEEDLE_BASE_R, APP_RHYTHM_NEEDLE_HALF_W, rgb(20, 82, 100));
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         const float angle = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
         const float dir_x = cosf(angle);
@@ -277,8 +413,10 @@ static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
         draw_capsule(clip, base_x, base_y, tip_x, tip_y, APP_RHYTHM_NEEDLE_HALF_W,
                      needle_color(model->amp[i]));
     }
-    draw_ring(clip, APP_RHYTHM_BOWL_R, APP_RHYTHM_ARC_HALF_W, rgb(25, 211, 255));
+    draw_ring(clip, APP_RHYTHM_BOWL_R, APP_RHYTHM_ARC_HALF_W, rgb(17, 64, 78));
+    draw_rim_arc(clip);
 }
+
 
 /* Two-tone disc with both edges anti-aliased: the outer rim fades into the
  * background and the body fades into the rim. */

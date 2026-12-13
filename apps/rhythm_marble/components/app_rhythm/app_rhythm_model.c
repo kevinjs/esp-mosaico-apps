@@ -261,11 +261,13 @@ static void integrate(app_rhythm_model_t *model, float dt, float wall_speed)
     float dx = model->ball_x - APP_RHYTHM_CX;
     float dy = model->ball_y - APP_RHYTHM_CY;
     float distance = sqrtf(dx * dx + dy * dy);
-    /* The ball rides the rail, not the rim: the ball's surface is the rail's inner
-     * edge, so a ball rolling along it passes the fan's ends without meeting a
-     * wall and the band between rail and rim stays open. */
+    /* The ball rides the rail, not the rim: the ball's surface is tangent to the
+     * needle bases, which sit on the rail, so a ball rolling along it passes the
+     * fan's ends without meeting a wall and the band between rail and rim stays
+     * open. The rail's stroke is the needle's half width, so that tangency is exact
+     * instead of a guessed clearance. */
     const float limit =
-        APP_RHYTHM_NEEDLE_BASE_R - APP_RHYTHM_BALL_R - APP_RHYTHM_RAIL_HALF_W;
+        APP_RHYTHM_NEEDLE_BASE_R - APP_RHYTHM_BALL_R - APP_RHYTHM_NEEDLE_HALF_W;
 
     /* The needles are the wall everywhere, not only inside the fan: searching the
      * whole circle keeps the end needles solid from outside, so there is no

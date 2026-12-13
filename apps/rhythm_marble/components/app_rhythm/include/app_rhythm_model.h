@@ -32,25 +32,33 @@ extern "C" {
  * layer resting on the rim instead of teeth cut into it. The ball rides the rail,
  * not the rim: without that the layer's ends would be radial walls and a ball
  * rolling along the ring could never get into the fan. */
-#define APP_RHYTHM_NEEDLE_GAP 9.0f
-#define APP_RHYTHM_NEEDLE_REST_LEN 2.0f
+#define APP_RHYTHM_NEEDLE_GAP 7.0f
+#define APP_RHYTHM_NEEDLE_REST_LEN 3.0f
 /** Tip radius of a fully lit band. */
 #define APP_RHYTHM_NEEDLE_PEAK_R 192.0f
-/** The rail the needles stand on: a full circle inside the rim, drawn thicker and
- * brighter than the rim because it is the surface that catches the ball, so it is
- * the one the player has to be able to see. */
+/** The rail the needles stand on: a full circle inside the rim, drawn at background
+ * weight. It is a bed, not a light source: what the player has to read is which
+ * stretch of the rim is live, so a lit rail would only compete with that. */
 #define APP_RHYTHM_NEEDLE_BASE_R (APP_RHYTHM_BOWL_R - APP_RHYTHM_NEEDLE_GAP)
 /** Tip radius of a band at rest. */
 #define APP_RHYTHM_NEEDLE_REST_R (APP_RHYTHM_NEEDLE_BASE_R - APP_RHYTHM_NEEDLE_REST_LEN)
-/** Half width of the drawn needle capsule. */
+/** Half width of the drawn needle capsule, shared with the rail: the rail's stroke
+ * and the needle bases are then the same circle, and the ball's limit is derived
+ * from it so the ball's surface is exactly tangent to the bases it rolls on. */
 #define APP_RHYTHM_NEEDLE_HALF_W 1.6f
-/** Half width of the rail stroke. It is thicker than the rim because the rail, not
- * the rim, is the surface the ball bounces off: the thick inner ring is what tells
- * the player where a catch happens. The ball's limit is measured from the rail's
- * inner edge, so a thicker rail moves the play surface rather than hiding it. */
-#define APP_RHYTHM_RAIL_HALF_W 3.0f
-/** Half width of the rim arc stroke. */
+/** Half width of the rim's base track: the full circle the reflection arc can move
+ * over. Drawn dim, because its job is to show the arc's range, not to compete with
+ * the arc itself. */
 #define APP_RHYTHM_ARC_HALF_W 1.6f
+/** Half width of the live stretch of the rim. A catch only counts inside the fan, so
+ * that stretch is the one bright thing in the field and it is drawn heavier than the
+ * track it sits on. */
+#define APP_RHYTHM_ARC_ACTIVE_HALF_W 2.8f
+/** Outside edge of the soft halo around the live stretch, and how far past the fan's
+ * ends the highlight fades out. Together they keep the highlight from ending as a
+ * chopped-off stroke, and read as the arc glowing rather than as a painted wedge. */
+#define APP_RHYTHM_ARC_GLOW_HALF_W 7.0f
+#define APP_RHYTHM_ARC_FADE_DEG 7.0f
 #define APP_RHYTHM_ANGLE_MIN 60.0f
 #define APP_RHYTHM_ANGLE_MAX 120.0f
 

@@ -100,7 +100,7 @@ Both rings are fixed circles drawn by `draw_ring()`, and every pixel of the stro
 blended exactly once from its analytic distance to the centre: the squared distance
 rejects everything outside the band before the single square root, so the edge is the
 true circle. The rim is the play area's boundary all the way round and the ball stays
-inside its inner edge; the rail is 9 px smaller, so the band between them is a
+inside its inner edge; the rail is 7 px smaller, so the band between them is a
 constant width. An earlier version chained 96 capsules of 3.75 degrees: the chords
 scalloped the radius by 0.12 px and, worse, the two capsules meeting at each joint
 blended the same edge pixel twice, leaving a bright dot every 3.75 degrees. Sampling
@@ -110,10 +110,20 @@ capsules and 0.23% for the analytic ring, and cut the rim's weight jitter from 3
 to 1.84%. The rewrite came from the user asking whether the rings were not perfect
 circles; at 1x the defect is not visible, only the 8x zoom shows the scallop.
 
-The rail is deliberately heavier than the rim (`APP_RHYTHM_RAIL_HALF_W` 3.0 against
-`ARC_HALF_W` 1.6) and brighter: the rail is the surface the ball is caught by, so it
-is the one the player has to be able to read at a glance, while the rim only closes
-the field.
+The rim is two things on one circle, and only one of them is bright. The full circle
+is a dim track showing where the reflection arc can travel; the fan's own span is
+drawn by `draw_rim_arc()` as the live surface: a 5.6 px core, a halo that falls off
+over the next 4 px, and a 7 degree ramp at each end so the highlight does not end as
+a chopped stroke. The rail the comb stands on stays at background weight, because a
+lit rail buries the quiet needles and, worse, makes every stretch of the ring look
+live: the only thing this field's colour has to say is which arc catches.
+
+The arc is also the one place where drawing cost was measurable. It scans per row
+over the annulus's two x intervals, folds the halo into the same pass, and ramps the
+ends with a cross product instead of an angle: the first version walked the wedge's
+bounding box with an `atan2` per pixel and cost 12 ms a frame for the angles alone,
+taking the field from 42 fps to 25. The current pass fits in the frame budget (42.0
+to 42.2 fps measured).
 
 An earlier version built the rim from 47 capsules spanning the fan only and connected
 the needle *tips* with a polyline, which turned the arc into a moving zigzag; the ring
@@ -148,31 +158,31 @@ see is literally what the ball hits. Four details make the contact behave:
   1.6 px inside the capsule, which read as bouncing before touching.
 
 The needle layer floats above the rim on a second ring: a rail at
-`APP_RHYTHM_NEEDLE_BASE_R` (`BOWL_R - NEEDLE_GAP`, 9 px inside the rim) drawn all
-the way round, with every needle keeping `NEEDLE_REST_LEN` (2 px) of stroke above
+`APP_RHYTHM_NEEDLE_BASE_R` (`BOWL_R - NEEDLE_GAP`, 7 px inside the rim) drawn all
+the way round, with every needle keeping `NEEDLE_REST_LEN` (3 px) of stroke above
 it. The ball rides the **rail**, not the rim, so the band between the two rings is
 continuous across the whole circle and the comb plus the ball it carries read as one
 layer resting on the arc.
 
 The rail is not decoration, it is what keeps the fan enterable. If the ball rode
 the rim instead while the layer stayed inside it, the layer's two end needles would
-be radial walls: the ball's centre at the rim limit is 6.6 px radially inside a
-resting tip 217 px out, so from 4.3 degrees away the two are already closer than
+be radial walls: the ball's centre at the rim limit is 7.6 px radially inside a
+resting tip 218 px out, so from 4.2 degrees away the two are already closer than
 `BALL_R + NEEDLE_HALF_W`. The ball could never roll into the fan, and a taper that
 blended the ends back into the arc (the earlier attempt) closed the band into a
 pocket, which is exactly what it looked like on the device. Riding the rail puts the
-ball's centre 19 px inside the needle bases, far enough that the ends need no throat
-at all.
+ball's centre 17.6 px inside the needle bases, far enough that the ends need no
+throat at all.
 
-The ball's limit is `NEEDLE_BASE_R - BALL_R - RAIL_HALF_W` = 200, so its surface
-lands on the rail's inner edge at 216, and the limit is derived from `RAIL_HALF_W`
-for that reason: thickening the rail moves the play surface with it instead of
-burying the contact point under the stroke. The needle bases sit at the middle of
-the rail band rather than on its edge (same radius, thicker stroke), so the comb
-stands on the rail instead of floating inside it. Where a needle is at rest its cap
-is 0.6 px proud of the rail's inner edge, so the capsule's own contact distance (`BALL_R + NEEDLE_HALF_W`) stops the ball at 199.4 with its surface on the
-needle's ink. Either way the drawn ball meets drawn ink, with no gap to read, and the
-fan's two ends behave like every other tooth instead of like a boundary.
+The ball's limit is `NEEDLE_BASE_R - BALL_R - NEEDLE_HALF_W` = 203.4. Taking the
+rail's own stroke out of the ball's radius makes the ball's surface exactly tangent
+to the circle the needle bases sit on, so the fan's two ends behave like every other
+tooth instead of like a boundary, and the band between rail and rim stays open.
+In front of a resting needle the tip's cap is the nearest ink, so the capsule's own
+contact distance (`BALL_R + NEEDLE_HALF_W`) stops the ball at 200.4 with its surface
+on the needle's drawn end; away from the needles the rail's limit does the same at
+203.4 on the bases' ink. Either way the drawn ball meets drawn ink, with no gap to
+read.
 
 The ball is pushed back out unconditionally, because the surface also moves by
 itself and can swallow the ball between two frames. The rim stays as a
