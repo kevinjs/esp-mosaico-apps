@@ -1,13 +1,15 @@
 # app_rhythm
 
-Draws the ball field: a stationary rim arc with 48 needles reaching inward from it
-plus a ball that bounces on those needle tips. The field covers the whole 480x480
+Draws the ball field: a rim arc carrying 48 needles that reach inward from it plus a
+ball that bounces on those needle tips. The fan's centre starts at the bottom of the
+panel and follows the device's tilt from there. The field covers the whole 480x480
 panel; there is no label strip. The model is pure C with no allocation, no locks
 and no globals; the drawing half is a GSP Canvas producer.
 
-Public API: `app_rhythm_create()`, `app_rhythm_read()`, `app_rhythm_destroy()`.
-The spectrum arrives as an `app_rhythm_spectrum_fn` callback, so this component
-never links the audio producer.
+Public API: `app_rhythm_create()`, `app_rhythm_read()`, `app_rhythm_destroy()`, and
+`app_rhythm_set_tilt()` for the fan's lean source. The spectrum arrives as an
+`app_rhythm_spectrum_fn` callback and the tilt as an `app_rhythm_tilt_fn` callback,
+so this component links neither the audio producer nor the IMU.
 
 ## Scene contract
 
@@ -38,6 +40,25 @@ because every dirty rectangle is canvas-local.
 - `app_rhythm_destroy()` deletes the timer, stops the Canvas and flushes before
   freeing the callback context. GSP keeps the context pointer until then, so
   freeing earlier would leave the renderer with a dangling pointer.
+
+## Following the device
+
+`app_rhythm_set_tilt()` hands the field a callback that reports where world-down is
+on the panel, in screen degrees; the fan's centre starts at 90 (the panel's bottom)
+and is eased there by `app_rhythm_model_aim()`. The easing is a first-order lag
+stepped with the real frame interval, `k = dt / (tau + dt)` with tau 0.12 s, so it
+cannot overshoot however long a frame took, and the shorter way round is taken so a
+tilt across 0 degrees does not swing the fan the long way. A `false` reading holds
+the fan where it is, which is what a device without an IMU reports for its whole
+life and what a face-up device reports too: with less than `APP_TILT_MIN_G` of
+gravity in the panel's plane there is no direction to follow, only noise.
+
+The fan is repainted as a whole, so `APP_RHYTHM_ARC_REDRAW_DEG` (0.1 degree, about
+a third of a pixel at the rim) gates the invalidation: a resting device's target
+wobbles by a fraction of a degree every sample, and repainting the fan for that
+would spend the frame budget on nothing. The comparison runs against the angle the
+last repaint was asked for, not the previous frame's, so slow drift still lands a
+repaint instead of accumulating silently.
 
 ## Dirty rectangles
 
@@ -76,6 +97,15 @@ Measured on device (20 ms tick, 480x480 CO5300):
 | Draw the 44x39 ball | 1.3 ms |
 | One present | ~9 ms, independent of area |
 | Frame with the fan + ball dirty | ~23 ms, 43 fps |
+
+Presenting is the one place where pixels cost more than drawing them. With the fan
+and the ball uploaded separately (~17k px a frame) the present path spends about
+1.1 us per pixel, roughly twice the 0.5 us the drawing half pays, so a rectangle a
+few thousand pixels too large is worth several frames a second: growing the fan's
+rect by seven pixels of radius, four rows, took the field from 42 to 35 fps. The
+rect therefore stops at the rim plus its margin, and the arc's halo is only ever
+drawn inside it — the outermost 3.5 px of the fade is clipped away, and asking for
+it costs six frames a second.
 
 The tick period is not free to choose. The timer runs on the render task, which
 services it once per loop, so a period that does not fit inside a frame is rounded

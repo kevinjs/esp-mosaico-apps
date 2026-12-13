@@ -22,13 +22,20 @@ producer, so it needs a host drawing target before simulation is meaningful.
 
 ## What the field does
 
-A stationary rim arc carries 48 needles that reach inward toward the centre as the
-music plays, and the ball bounces on those needles themselves: the wall is the
-capsule the renderer draws, so the surface moves and the bounce direction is not
-predictable from the song. The needles stand on a rail ring set 7 px inside the arc,
-and the ball rides that rail too, so the band between the two rings runs the whole
-way round and the comb reads as a layer resting on the rim rather than as teeth cut
-into it.
+A rim arc carries 48 needles that reach inward toward the centre as the music plays,
+and the ball bounces on those needles themselves: the wall is the capsule the
+renderer draws, so the surface moves and the bounce direction is not predictable
+from the song. The needles stand on a rail ring set 7 px inside the arc, and the ball
+rides that rail too, so the band between the two rings runs the whole way round and
+the comb reads as a layer resting on the rim rather than as teeth cut into it.
+
+The fan follows the device. `main` starts the BMI270 and publishes where world-down
+is on the panel from a 20 ms task, and the field eases the fan's centre there with a
+0.12 s lag, so turning the device slides the live stretch of the ring around it. A
+device held face up or face down reports no direction in the panel's plane and the
+fan holds its last angle; the app also runs with no IMU at all, where the fan simply
+stays at the bottom. See [`app_rhythm`](components/app_rhythm/README.md) for the
+threshold, the filter and why the fan is not repainted for sub-pixel movement.
 
 A catch only counts inside the fan, so the field spends its colour on exactly one
 thing: which stretch of the rim is live. The rail is drawn at background weight, the
@@ -48,7 +55,7 @@ and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`
 | `app_audio` | I2S/codec output, the PCM ring, the synth producer and the 512-point FFT |
 | `app_display` | BSP panel, touch and the GSP present target |
 | `app_config` | Device-side shared configuration reads |
-| `main` | Device startup and composition only |
+| `main` | Device startup, IMU sampling and composition only |
 
 ## Design notes: the traps this app is built around
 
@@ -138,10 +145,11 @@ because the GSP simulator honours Canvas draw callbacks for hosts advertising
 instead of `app_audio`, which depends on the codec, the BSP and FreeRTOS.
 
 Dependency direction is `main -> app_rhythm -> ESP-GSP`,
-`main -> app_audio -> BSP codec`, `main -> app_display -> BSP/ESP-GSP`, and
+`main -> app_audio -> BSP codec`, `main -> app_display -> BSP/ESP-GSP`,
+`main -> BSP IMU` for the fan's lean, and
 `main -> app_config -> esp_mosaico_app_recovery`. No application component depends on
-`main` or on its sibling. `app_rhythm` never links `app_audio`: the spectrum arrives
-as an `app_rhythm_spectrum_fn` callback. Public headers live in `include/`; private
+`main` or on its sibling. `app_rhythm` never links `app_audio` or the BSP: the
+spectrum and the lean arrive as callbacks. Public headers live in `include/`; private
 state stays in implementation files. Each component README includes its contract and
 usage.
 

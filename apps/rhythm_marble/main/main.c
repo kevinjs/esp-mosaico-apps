@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <math.h>
+
 #include "app_audio.h"
 #include "app_config.h"
 #include "app_display.h"
 #include "app_rhythm.h"
+#include "bsp/esp_mosaico.h"
 #include "esp_iris.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "iris_ota_support.h"
 #include "iris_screen_mirror.h"
 #include "mbedtls/platform_util.h"
@@ -13,6 +19,59 @@
 #include "ui_bundle.h"
 
 static const char *TAG = "rhythm_marble";
+
+/* The field takes its tilt from the accelerometer: the fan hangs at the world's
+ * low side, so turning the device slides it along the ring. Below this much gravity
+ * in the panel's plane the direction is noise (the device is face up or face down),
+ * and the fan holds its last angle instead of spinning. */
+#define APP_TILT_MIN_G 0.45f
+/* The IMU is sampled off the render task: one accelerometer burst takes about
+ * 1.1 ms on the shared I2C bus, so at 20 ms it costs ~5% of a core and never
+ * sits in a frame. The task also runs below the render task's priority, so a
+ * sample cannot preempt a frame it would only lengthen. */
+#define APP_TILT_PERIOD_MS 20
+#define APP_TILT_TASK_PRIO 3
+
+static volatile float s_tilt_deg;
+static volatile bool s_tilt_valid;
+
+static void tilt_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        float ax = 0.0f;
+        float ay = 0.0f;
+        float az = 0.0f;
+        if (bsp_imu_get_accel(&ax, &ay, &az) == ESP_OK) {
+            const float planar = sqrtf(ax * ax + ay * ay);
+            /* BMI270 is mounted with +z out of the screen and +y up it, while screen
+             * y grows downward, so world-down on the panel is (ax, -ay). */
+            float deg = atan2f(-ay, ax) * (180.0f / 3.14159265f);
+            if (deg < 0.0f) {
+                deg += 360.0f;
+            }
+            if (planar >= APP_TILT_MIN_G) {
+                s_tilt_deg = deg;
+                s_tilt_valid = true;
+            } else {
+                s_tilt_valid = false;
+            }
+        } else {
+            s_tilt_valid = false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(APP_TILT_PERIOD_MS));
+    }
+}
+
+static bool tilt_angle(float *angle_deg, void *ctx)
+{
+    (void)ctx;
+    if (!s_tilt_valid) {
+        return false;
+    }
+    *angle_deg = s_tilt_deg;
+    return true;
+}
 
 /* The composition root retains owned handles, never controller internals. */
 static struct {
@@ -65,8 +124,25 @@ void app_main(void)
     if (audio_err != ESP_OK) {
         ESP_LOGE(TAG, "Audio unavailable (0x%x); field runs silent", audio_err);
     }
+    /* The IMU is optional: without it the fan simply stays where it started. */
+    const bsp_imu_config_t imu_config = BSP_IMU_CONFIG_DEFAULT();
+    esp_err_t imu_err = bsp_imu_init();
+    if (imu_err == ESP_OK) {
+        imu_err = bsp_imu_start(&imu_config);
+    }
+    if (imu_err != ESP_OK) {
+        ESP_LOGW(TAG, "IMU unavailable (%s); the fan will not follow the device",
+                 esp_err_to_name(imu_err));
+    } else if (xTaskCreatePinnedToCore(tilt_task, "imu.tilt", 3072, NULL, APP_TILT_TASK_PRIO, NULL,
+                                       0) != pdPASS) {
+        ESP_LOGW(TAG, "tilt task unavailable; the fan will not follow the device");
+        imu_err = ESP_ERR_NO_MEM;
+    }
     ESP_ERROR_CHECK_WITHOUT_ABORT(
         app_rhythm_create(application.ui, app_audio_spectrum, NULL, &application.rhythm));
+    if (imu_err == ESP_OK && application.rhythm) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(app_rhythm_set_tilt(application.rhythm, tilt_angle, NULL));
+    }
     /* GSP retains the callback context. Device UI/controller live until reboot;
      * teardown requires quiescing GSP before app_rhythm_destroy(), then closing UI. */
     ESP_LOGI(TAG, "Rhythm marble ready");

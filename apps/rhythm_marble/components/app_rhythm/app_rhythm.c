@@ -29,6 +29,10 @@ static const char *TAG = "app.rhythm";
  * again; three frames survive a drop without turning the ball's rectangle into a
  * trail across the field. */
 #define APP_RHYTHM_DAMAGE_FRAMES 3
+/* The fan is repainted as a whole, so a resting accelerometer's jitter must not
+ * reach the renderer: 0.1 degree at the rim is a little over a third of a pixel,
+ * and it only decides when the next repaint is worth asking for. */
+#define APP_RHYTHM_ARC_REDRAW_DEG 0.1f
 
 /* The field is a Canvas: the renderer hands back only the dirty rows, so the
  * whole bowl is redrawn per region instead of being tracked as objects. */
@@ -36,6 +40,8 @@ struct app_rhythm {
     esp_gsp_handle_t ui;
     app_rhythm_spectrum_fn spectrum;
     void *spectrum_ctx;
+    app_rhythm_tilt_fn tilt;
+    void *tilt_ctx;
     app_rhythm_model_t model;
     /* Frozen copy of the model for the draw callback. The renderer may run the
      * callback after the tick that requested the repaint, and drawing live state
@@ -53,6 +59,9 @@ struct app_rhythm {
     gsp_rect_t pending_rect;
     bool pending_valid;
     float radius_cache[APP_RHYTHM_BANDS];
+    /* Fan centre the last repaint was asked for. Compared against the model so a
+     * sub-pixel drift does not repaint the whole fan. */
+    float arc_drawn;
     uint32_t bands;
     int64_t last_tick_us;
     esp_gsp_err_t last_error;
@@ -272,11 +281,13 @@ static void draw_ring(canvas_clip_t *clip, float radius, float half_width, uint1
  * the arc, i.e. radial, so it lines up with the last needle's axis.
  *
  * Two things keep this cheap enough for a 42 fps frame. The per-row scan visits only
- * the annulus's x intervals; walking the wedge's bounding box instead visits about
- * ten times the pixels for the same result, and on the device that was 4 fps. And the
- * cut is a cross product, not an atan2 per pixel: an atan2 in that loop cost 12 ms a
- * frame. The span is assumed not to cross 0 degrees, which the fan never does. */
-static void draw_rim_arc(canvas_clip_t *clip)
+ * the annulus's x intervals, clipped to the wedge's own x range for that row, which
+ * the two end rays bound with one linear inequality each; walking the wedge's
+ * bounding box instead visits about ten times the pixels for the same result, and on
+ * the device that was 4 fps. And the cut is a cross product, not an atan2 per pixel:
+ * an atan2 in that loop cost 12 ms a frame. The span is always 60 degrees, well under
+ * half a turn, so the two end rays bound the wedge on their own. */
+static void draw_rim_arc(canvas_clip_t *clip, const app_rhythm_model_t *model)
 {
     const float radius = APP_RHYTHM_BOWL_R;
     const float core = APP_RHYTHM_ARC_ACTIVE_HALF_W;
@@ -286,8 +297,9 @@ static void draw_rim_arc(canvas_clip_t *clip)
     const float inner_sq = (radius - reach) * (radius - reach);
     const float outer_sq = (radius + reach) * (radius + reach);
     const float limit = radius + reach;
-    const float from = APP_RHYTHM_ANGLE_MIN;
-    const float to = APP_RHYTHM_ANGLE_MAX;
+    const float span = APP_RHYTHM_ANGLE_MAX - APP_RHYTHM_ANGLE_MIN;
+    const float from = model->arc_deg - span * 0.5f;
+    const float to = model->arc_deg + span * 0.5f;
     const float from_rad = from * APP_RHYTHM_DEG_PER_RAD;
     const float to_rad = to * APP_RHYTHM_DEG_PER_RAD;
     const float from_x = cosf(from_rad);
@@ -361,9 +373,39 @@ static void draw_rim_arc(canvas_clip_t *clip)
             span_hi[1] = APP_RHYTHM_CX + dx_outer;
             spans = 2;
         }
+        /* The wedge's x range on this row. Each end ray is a half-plane, so on a
+         * fixed row it becomes one linear bound on x; the pair of them is the wedge
+         * because a 60 degree span is always shorter than half a turn. */
+        float row_lo = -limit;
+        float row_hi = limit;
+        if (from_y > 1e-6f) {
+            const float bound = from_x * dy / from_y;
+            row_hi = bound < row_hi ? bound : row_hi;
+        } else if (from_y < -1e-6f) {
+            const float bound = from_x * dy / from_y;
+            row_lo = bound > row_lo ? bound : row_lo;
+        } else if (from_x * dy < 0.0f) {
+            continue;
+        }
+        if (to_y > 1e-6f) {
+            const float bound = to_x * dy / to_y;
+            row_lo = bound > row_lo ? bound : row_lo;
+        } else if (to_y < -1e-6f) {
+            const float bound = to_x * dy / to_y;
+            row_hi = bound < row_hi ? bound : row_hi;
+        } else if (-to_x * dy < 0.0f) {
+            continue;
+        }
         for (int s = 0; s < spans; ++s) {
-            int xa = (int)floorf(span_lo[s]);
-            int xb = (int)ceilf(span_hi[s]);
+            float lo = span_lo[s];
+            float hi = span_hi[s];
+            const float wedge_lo = APP_RHYTHM_CX + row_lo;
+            const float wedge_hi = APP_RHYTHM_CX + row_hi;
+            lo = lo > wedge_lo ? lo : wedge_lo;
+            hi = hi < wedge_hi ? hi : wedge_hi;
+            /* One pixel of slack so the cut's anti-aliasing survives the clamp. */
+            int xa = (int)floorf(lo) - 1;
+            int xb = (int)ceilf(hi) + 1;
             if (xa < min_x) {
                 xa = min_x;
             }
@@ -415,7 +457,7 @@ static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
 {
     draw_ring(clip, APP_RHYTHM_NEEDLE_BASE_R, APP_RHYTHM_NEEDLE_HALF_W, rgb(20, 82, 100));
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
-        const float angle = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
+        const float angle = app_rhythm_needle_angle(model, i) * APP_RHYTHM_DEG_PER_RAD;
         const float dir_x = cosf(angle);
         const float dir_y = sinf(angle);
         const float base_x = APP_RHYTHM_CX + dir_x * APP_RHYTHM_NEEDLE_BASE_R;
@@ -426,7 +468,7 @@ static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
                      needle_color(model->amp[i]));
     }
     draw_ring(clip, APP_RHYTHM_BOWL_R, APP_RHYTHM_ARC_HALF_W, rgb(17, 64, 78));
-    draw_rim_arc(clip);
+    draw_rim_arc(clip, model);
 }
 
 
@@ -525,8 +567,28 @@ static gsp_rect_t rect_union(gsp_rect_t a, gsp_rect_t b)
     };
 }
 
+/* Short-way difference of two fan centres in degrees, -180..180. Both are folded
+ * into 0..360, so one step each way is enough. */
+static float arc_delta(float a, float b)
+{
+    float d = a - b;
+    if (d > 180.0f) {
+        d -= 360.0f;
+    } else if (d < -180.0f) {
+        d += 360.0f;
+    }
+    return d;
+}
+
 /* Tight bounds of the needle fan, so the dirty rect covers it instead of a
- * full-width band. The 60 degree fan is 205 px wide and 50 px tall. */
+ * full-width band. The 60 degree fan is 205 px wide and 50 px tall.
+ *
+ * The outer sample is the rim, plus the rect margin; that radius is also where the
+ * arc's halo stops being drawn, because the draw callback only ever paints inside
+ * the rect it was handed. Growing the sample to the halo's full reach instead made
+ * the fan four rows taller and cost six frames a second (42 -> 35 measured): the
+ * present path spends about 1.1 us per pixel, twice the drawing rate, so a few
+ * thousand extra pixels per frame are not free. */
 static gsp_rect_t needle_bounds(const app_rhythm_model_t *model)
 {
     float x1 = 1e9f;
@@ -534,7 +596,7 @@ static gsp_rect_t needle_bounds(const app_rhythm_model_t *model)
     float x2 = -1e9f;
     float y2 = -1e9f;
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
-        const float angle = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
+        const float angle = app_rhythm_needle_angle(model, i) * APP_RHYTHM_DEG_PER_RAD;
         const float dir_x = cosf(angle);
         const float dir_y = sinf(angle);
         const float radius[2] = {APP_RHYTHM_BOWL_R, model->radius[i]};
@@ -594,10 +656,25 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
         .active = active,
     };
     app_rhythm_model_set_spectrum(&state->model, &spectrum);
+    /* The fan follows the device: the tilt source reports where "down" is on the
+     * panel, and the model eases the fan's centre there. A false reading holds the
+     * fan, which is what a device with no IMU does for its whole life. */
+    const float arc_before = state->model.arc_deg;
+    float arc_target = arc_before;
+    const bool tilted = state->tilt ? state->tilt(&arc_target, state->tilt_ctx) : false;
+    app_rhythm_model_aim(&state->model, tilted, arc_target, dt);
+    /* Only a move worth seeing is worth repainting: a resting device reports a
+     * target that wobbles by a fraction of a degree, and repainting the fan for
+     * that would spend the frame budget on nothing. */
+    const float arc_step = arc_delta(state->model.arc_deg, state->arc_drawn);
+    const bool arc_moved = fabsf(arc_step) >= APP_RHYTHM_ARC_REDRAW_DEG;
+    if (arc_moved) {
+        state->arc_drawn = state->model.arc_deg;
+    }
     app_rhythm_model_step(&state->model, dt);
     memcpy(&state->draw, &state->model, sizeof(state->draw));
 
-    bool needles_moved = false;
+    bool needles_moved = arc_moved;
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         if (fabsf(state->model.radius[i] - state->radius_cache[i]) >= 0.25f) {
             needles_moved = true;
@@ -665,6 +742,7 @@ esp_gsp_err_t app_rhythm_create(esp_gsp_handle_t ui, app_rhythm_spectrum_fn spec
     state->spectrum = spectrum;
     state->spectrum_ctx = spectrum_ctx;
     app_rhythm_model_init(&state->model);
+    state->arc_drawn = state->model.arc_deg;
     memcpy(&state->draw, &state->model, sizeof(state->draw));
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         state->radius_cache[i] = state->model.radius[i];
@@ -686,6 +764,17 @@ esp_gsp_err_t app_rhythm_create(esp_gsp_handle_t ui, app_rhythm_spectrum_fn spec
     return ESP_GSP_OK;
 }
 
+esp_gsp_err_t app_rhythm_set_tilt(app_rhythm_handle_t handle, app_rhythm_tilt_fn tilt,
+                                  void *tilt_ctx)
+{
+    if (!handle) {
+        return ESP_GSP_ERR_INVALID_ARG;
+    }
+    handle->tilt = tilt;
+    handle->tilt_ctx = tilt_ctx;
+    return ESP_GSP_OK;
+}
+
 esp_gsp_err_t app_rhythm_read(app_rhythm_handle_t handle, app_rhythm_snapshot_t *out)
 {
     if (!handle || !out) {
@@ -695,6 +784,7 @@ esp_gsp_err_t app_rhythm_read(app_rhythm_handle_t handle, app_rhythm_snapshot_t 
         .bounces = handle->model.bounces,
         .ball_x = handle->model.ball_x,
         .ball_y = handle->model.ball_y,
+        .arc_deg = handle->model.arc_deg,
         .energy = handle->model.energy,
         .bands = handle->bands,
         .last_error = handle->last_error,

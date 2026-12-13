@@ -20,7 +20,8 @@ extern "C" {
 /** Bowl geometry in canvas coordinates (y grows downward). The rim circle is the
  * play area's boundary, drawn as a closed ring all the way round, and the ball stays
  * inside its inner edge. The needles hang from a rail a few pixels inside it and
- * span 60 degrees at the bottom.
+ * span 60 degrees around the fan's centre, which starts at the bottom of the panel
+ * and follows the device from there.
  * CY +/- BOWL_R = 12..468, inside the 480 px canvas. */
 #define APP_RHYTHM_CX 240.0f
 #define APP_RHYTHM_CY 240.0f
@@ -60,6 +61,11 @@ extern "C" {
 #define APP_RHYTHM_ARC_GLOW_HALF_W 7.0f
 #define APP_RHYTHM_ANGLE_MIN 60.0f
 #define APP_RHYTHM_ANGLE_MAX 120.0f
+/** Where the fan starts, and how long it takes to follow the device. The panel's
+ * bottom is 90 degrees; the lag hides accelerometer noise without feeling heavy, and
+ * it is a first-order filter, so a steady tilt settles with no overshoot. */
+#define APP_RHYTHM_ARC_CENTER_DEG 90.0f
+#define APP_RHYTHM_ARC_TAU_S 0.12f
 
 /** Immutable input for one model step: normalized 0..1 band energies. */
 typedef struct {
@@ -76,6 +82,7 @@ typedef struct {
     float tip_min;                  /*!< Deepest tip radius, the collision gate */
     float wall_amp;                 /*!< Largest inward amp step since the last
                                      *   physics step; drives the wall speed */
+    float arc_deg;                  /*!< Centre of the fan, screen degrees */
     float ball_x;
     float ball_y;
     float ball_vx;
@@ -88,8 +95,13 @@ typedef struct {
 /** Resets the bowl to rest with the ball dropped above its lowest point. */
 void app_rhythm_model_init(app_rhythm_model_t *model);
 
-/** Angle in degrees of one needle, from the right side toward the left. */
-float app_rhythm_needle_angle(int index);
+/** Angle in degrees of one needle, laid out across the fan's span around
+ * `model->arc_deg`. Wraps past 0 and 360 like any screen angle. */
+float app_rhythm_needle_angle(const app_rhythm_model_t *model, int index);
+
+/** Eases the fan's centre toward `target_deg` along the shorter way round. A false
+ * `valid` holds the fan where it is, which is what a lost tilt reading should do. */
+void app_rhythm_model_aim(app_rhythm_model_t *model, bool valid, float target_deg, float dt);
 
 /** Interpolated needle tip radius at a screen angle (degrees, y down). */
 float app_rhythm_model_radius_at(const app_rhythm_model_t *model, float angle_deg);

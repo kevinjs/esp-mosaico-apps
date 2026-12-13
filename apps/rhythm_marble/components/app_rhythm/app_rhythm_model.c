@@ -25,16 +25,45 @@
  * the inward wall speed the ball inherits. */
 #define APP_RHYTHM_TIP_SPAN (APP_RHYTHM_NEEDLE_REST_R - APP_RHYTHM_NEEDLE_PEAK_R)
 
-float app_rhythm_needle_angle(int index)
+float app_rhythm_needle_angle(const app_rhythm_model_t *model, int index)
 {
+    const float span = APP_RHYTHM_ANGLE_MAX - APP_RHYTHM_ANGLE_MIN;
+    const float start = model->arc_deg - span * 0.5f;
     if (index <= 0) {
-        return APP_RHYTHM_ANGLE_MIN;
+        return start;
     }
     if (index >= APP_RHYTHM_BANDS - 1) {
-        return APP_RHYTHM_ANGLE_MAX;
+        return start + span;
     }
-    const float step = (APP_RHYTHM_ANGLE_MAX - APP_RHYTHM_ANGLE_MIN) / (APP_RHYTHM_BANDS - 1);
-    return APP_RHYTHM_ANGLE_MIN + step * (float)index;
+    return start + span * (float)index / (float)(APP_RHYTHM_BANDS - 1);
+}
+
+/* Signed difference a - b folded into -180..180. */
+static float angle_delta(float a, float b)
+{
+    float d = a - b;
+    while (d > 180.0f) {
+        d -= 360.0f;
+    }
+    while (d < -180.0f) {
+        d += 360.0f;
+    }
+    return d;
+}
+
+void app_rhythm_model_aim(app_rhythm_model_t *model, bool valid, float target_deg, float dt)
+{
+    if (!model || !valid || dt <= 0.0f) {
+        return;
+    }
+    /* First-order lag, stepped with the real interval: k = dt / (tau + dt) never
+     * overshoots however long a frame took. */
+    const float k = dt / (APP_RHYTHM_ARC_TAU_S + dt);
+    model->arc_deg += angle_delta(target_deg, model->arc_deg) * k;
+    model->arc_deg = fmodf(model->arc_deg, 360.0f);
+    if (model->arc_deg < 0.0f) {
+        model->arc_deg += 360.0f;
+    }
 }
 
 void app_rhythm_model_init(app_rhythm_model_t *model)
@@ -48,6 +77,7 @@ void app_rhythm_model_init(app_rhythm_model_t *model)
         model->radius[i] = APP_RHYTHM_NEEDLE_REST_R;
     }
     model->tip_min = APP_RHYTHM_NEEDLE_REST_R;
+    model->arc_deg = APP_RHYTHM_ARC_CENTER_DEG;
     model->ball_x = APP_RHYTHM_CX;
     model->ball_y = APP_RHYTHM_CY + APP_RHYTHM_BOWL_R - APP_RHYTHM_BALL_R - 70.0f;
     model->ball_vx = 90.0f;
@@ -186,7 +216,7 @@ static bool collide_needles(app_rhythm_model_t *model, float contact_r, float wa
     int best = -1;
 
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
-        const float a = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
+        const float a = app_rhythm_needle_angle(model, i) * APP_RHYTHM_DEG_PER_RAD;
         const float dir_x = cosf(a);
         const float dir_y = sinf(a);
         /* Tail on the rail, cap at the tip: exactly the capsule the renderer draws. */
