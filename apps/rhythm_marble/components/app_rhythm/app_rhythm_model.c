@@ -17,6 +17,9 @@
 #define APP_RHYTHM_RELEASE 0.18f
 #define APP_RHYTHM_SLOPE 0.12f
 #define APP_RHYTHM_SUBSTEP_PX 4.0f
+/* How long the live arc stays lit after a catch. Long enough to be seen at 40 fps
+ * (nine frames), short enough that two catches in a row read as two. */
+#define APP_RHYTHM_FLASH_S 0.22f
 #define APP_RHYTHM_DEG_PER_RAD 57.2957795f
 
 float app_rhythm_needle_angle(const app_rhythm_model_t *model, int index)
@@ -263,6 +266,9 @@ static bool collide_needles(app_rhythm_model_t *model, float contact_r)
          * tangential one alone, so the angle out is the angle in. */
         model->ball_vx -= 2.0f * normal_speed * nx;
         model->ball_vy -= 2.0f * normal_speed * ny;
+        /* The needles only exist inside the fan, so any needle contact is a catch:
+         * the live stretch lights up for a moment. */
+        model->flash = 1.0f;
         ++model->bounces;
     }
     model->ball_x = best_qx + nx * contact_r;
@@ -326,6 +332,14 @@ void app_rhythm_model_step(app_rhythm_model_t *model, float dt)
         return;
     }
     dt = dt > 0.1f ? 0.1f : dt;
+    /* The catch flash is linear in time, so it fades at the same rate whatever the
+     * frame rate is doing. */
+    if (model->flash > 0.0f) {
+        model->flash -= dt / APP_RHYTHM_FLASH_S;
+        if (model->flash < 0.0f) {
+            model->flash = 0.0f;
+        }
+    }
     /* A needle segment is only 4.6 px long, so a step longer than that can jump
      * over a single tip and miss the bounce that tip was supposed to give. */
     const float travel = sqrtf(model->ball_vx * model->ball_vx +

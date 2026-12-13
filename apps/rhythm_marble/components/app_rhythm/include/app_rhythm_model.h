@@ -34,9 +34,14 @@ extern "C" {
  * not the rim: without that the layer's ends would be radial walls and a ball
  * rolling along the ring could never get into the fan. */
 #define APP_RHYTHM_NEEDLE_GAP 7.0f
-#define APP_RHYTHM_NEEDLE_REST_LEN 3.0f
-/** Tip radius of a fully lit band. */
-#define APP_RHYTHM_NEEDLE_PEAK_R 192.0f
+#define APP_RHYTHM_NEEDLE_REST_LEN 5.0f
+/** Tip radius of a fully lit band. The stroke between rest and peak is 30 px, chosen
+ * by measurement rather than by eye: 48 px (peak 168) makes the fan's dirty rectangle
+ * 40 rows taller and the field settles at 33 fps, and the step from 30 to 36 px is
+ * where that frame is lost (39.5 fps -> 33.4), so 30 px is the longest travel that
+ * still fits the budget. A beat moves the tips six times their rest length, so the
+ * comb's motion is still the loudest thing in the field after the arc itself. */
+#define APP_RHYTHM_NEEDLE_PEAK_R 186.0f
 /** The rail the needles stand on: a full circle inside the rim, drawn at background
  * weight. It is a bed, not a light source: what the player has to read is which
  * stretch of the rim is live, so a lit rail would only compete with that. */
@@ -97,6 +102,7 @@ typedef struct {
     float ball_vy;
     uint32_t bounces;
     float energy; /*!< Peak amplitude of the last step, 0..1 */
+    float flash;  /*!< 1 right after a catch, decaying to 0; the arc's own pulse */
     bool primed;  /*!< False until the first spectrum arrives */
 } app_rhythm_model_t;
 

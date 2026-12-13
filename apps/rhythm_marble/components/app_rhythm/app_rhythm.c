@@ -62,6 +62,9 @@ struct app_rhythm {
     /* Fan centre the last repaint was asked for. Compared against the model so a
      * sub-pixel drift does not repaint the whole fan. */
     float arc_drawn;
+    /* Catch flash the last repaint was asked for, so the fade is repainted frame by
+     * frame and the frame that ends it still clears the last of it. */
+    float flash_drawn;
     uint32_t bands;
     int64_t last_tick_us;
     esp_gsp_err_t last_error;
@@ -292,7 +295,15 @@ static void draw_rim_arc(canvas_clip_t *clip, const app_rhythm_model_t *model)
 {
     const float radius = APP_RHYTHM_BOWL_R;
     const float core = APP_RHYTHM_ARC_ACTIVE_HALF_W;
-    const uint16_t color = rgb(25, 211, 255);
+    /* A catch lights the whole live stretch for a moment. Only the colour and the
+     * glow's strength change: widening the stroke would push ink past the fan's own
+     * dirty rectangle and bring back the clipped-glow flicker. */
+    const float flash = model->flash;
+    const uint16_t color =
+        flash > 0.0f
+            ? blend565(rgb(25, 211, 255), rgb(255, 255, 255),
+                       (uint32_t)(flash * 0.85f * 256.0f))
+            : rgb(25, 211, 255);
     /* The half pixel turns the reach into an anti-aliased edge at zero alpha. */
     const float reach_in = APP_RHYTHM_ARC_GLOW_IN + 0.5f;
     const float reach_out = APP_RHYTHM_ARC_GLOW_OUT + 0.5f;
@@ -355,8 +366,8 @@ static void draw_rim_arc(canvas_clip_t *clip, const app_rhythm_model_t *model)
         max_y = clip_bottom(clip) - 1;
     }
     /* The halo sits at a little over half the core's brightness, which is what reads
-     * as a glow rather than as a thicker line. */
-    const float glow = 0.55f;
+     * as a glow rather than as a thicker line; a catch pushes it up toward the core. */
+    const float glow = 0.55f + 0.4f * flash;
     for (int y = min_y; y <= max_y; ++y) {
         const float dy = (float)y + 0.5f - APP_RHYTHM_CY;
         const float dy_sq = dy * dy;
@@ -679,7 +690,11 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
     app_rhythm_model_step(&state->model, dt);
     memcpy(&state->draw, &state->model, sizeof(state->draw));
 
-    bool needles_moved = arc_moved;
+    /* The flash is lit ink like the needles, so it dirties the same rectangle. */
+    const bool flash_moved = state->model.flash != state->flash_drawn;
+    state->flash_drawn = state->model.flash;
+
+    bool needles_moved = arc_moved || flash_moved;
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         if (fabsf(state->model.radius[i] - state->radius_cache[i]) >= 0.25f) {
             needles_moved = true;

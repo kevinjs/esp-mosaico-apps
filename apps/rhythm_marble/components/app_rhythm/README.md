@@ -96,7 +96,9 @@ Measured on device (20 ms tick, 480x480 CO5300):
 | Draw the 216x57 fan | 4.1 ms |
 | Draw the 44x39 ball | 1.3 ms |
 | One present | ~9 ms, independent of area |
-| Frame with the fan + ball dirty | ~23 ms, 43 fps |
+| Frame with the fan + ball dirty | ~23 ms, 43 fps (24 px stroke) |
+| Same, stroke at 30 px | ~25 ms, 39.5 fps |
+| Same, stroke at 36 or 48 px | ~30 ms, 33 fps |
 
 Presenting is the one place where pixels cost more than drawing them. With the fan
 and the ball uploaded separately (~17k px a frame) the present path spends about
@@ -208,15 +210,24 @@ see is literally what the ball hits. Four details make the contact behave:
 
 The needle layer floats above the rim on a second ring: a rail at
 `APP_RHYTHM_NEEDLE_BASE_R` (`BOWL_R - NEEDLE_GAP`, 7 px inside the rim) drawn all
-the way round, with every needle keeping `NEEDLE_REST_LEN` (3 px) of stroke above
+the way round, with every needle keeping `NEEDLE_REST_LEN` (5 px) of stroke above
 it. The ball rides the **rail**, not the rim, so the band between the two rings is
 continuous across the whole circle and the comb plus the ball it carries read as one
 layer resting on the arc.
 
+A band travels 30 px between rest (`NEEDLE_REST_R`, 216) and full (`NEEDLE_PEAK_R`,
+186), so a beat moves the tips most of the way from the rail to the ball's own orbit
+and the comb is the loudest moving thing in the field after the arc. That travel is
+also what the dirty rectangle costs, and the cost arrives as a step rather than a
+slope: 24 px of travel renders 43 fps, 30 px still holds 39.5, but 36 px and 48 px
+both fall to 33 (30 ms a frame), so the budget loses a whole slot between 30 and
+36 px. 30 px is therefore the longest stroke that stays off that ledge; shortening it
+further, or narrowing the fan's 60 degree span, is the lever back.
+
 The rail is not decoration, it is what keeps the fan enterable. If the ball rode
 the rim instead while the layer stayed inside it, the layer's two end needles would
-be radial walls: the ball's centre at the rim limit is 7.6 px radially inside a
-resting tip 218 px out, so from 4.2 degrees away the two are already closer than
+be radial walls: the ball's centre at the rim limit is 5.6 px radially inside a
+resting tip 216 px out, so from 4.5 degrees away the two are already closer than
 `BALL_R + NEEDLE_HALF_W`. The ball could never roll into the fan, and a taper that
 blended the ends back into the arc (the earlier attempt) closed the band into a
 pocket, which is exactly what it looked like on the device. Riding the rail puts the
@@ -252,3 +263,12 @@ band under the contact point, plus the wall's own inward speed, made the directi
 depend on the music rather than on the surface the ball hit. Mirror-only also means
 the field has no rest state: the ball never settles, because nothing is taking energy
 out.
+
+The needles only exist inside the fan, so every needle contact is a catch: the model
+sets `flash` to 1 and `app_rhythm_model_step()` fades it to 0 over
+`APP_RHYTHM_FLASH_S` (0.22 s). The renderer turns the live stretch toward white and
+strengthens its glow by `flash`, and nothing else changes — the stroke is not widened,
+because ink past the fan's rectangle is exactly the clipping problem the halo's
+outward reach is bounded to avoid. `bounces` counts the catches for diagnostics.
+Measured on the device: 170 px/s stays 170 px/s, about one catch a second, and the
+flash is on screen about a fifth of the time.

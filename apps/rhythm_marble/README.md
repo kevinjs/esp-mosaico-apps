@@ -37,6 +37,13 @@ fan holds its last angle; the app also runs with no IMU at all, where the fan si
 stays at the bottom. See [`app_rhythm`](components/app_rhythm/README.md) for the
 threshold, the filter and why the fan is not repainted for sub-pixel movement.
 
+That arc is the game: the player tilts the device to bring the live stretch into the
+ball's path, and the ball leaves on the mirror angle of whatever needle it hit. The
+needles exist only inside the fan, so every touch is a catch and lights the whole
+stretch for a moment; `bounces` counts them. The ball keeps its speed for the life of
+the field, which is what makes a catch read: nothing else changes the angle it
+leaves at.
+
 A catch only counts inside the fan, so the field spends its colour on exactly one
 thing: which stretch of the rim is live. The rail is drawn at background weight, the
 rim's full circle is a dim track showing the range the arc can travel over, and the
@@ -70,7 +77,11 @@ and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`
    `Ttx=24562 us` against `Tf=16764 us`, i.e. 147% of a panel period, so the
    engine logs "no safe full-frame window" and the field runs at 20 fps. With the
    TE wait off, the two dirty tiles go out as partial writes and the same code
-   renders 43 fps (23 ms per frame: 5.4 ms drawing, ~18 ms presenting). Six
+   renders 43 fps (23 ms per frame: 5.4 ms drawing, ~18 ms presenting) with a 24 px
+   needle stroke; lengthening the stroke first to 30 px and then to 48 px showed the
+   step is not gradual: 30 px still holds 39.5 fps, while 36 px and 48 px both settle
+   at 33 fps, so the field ships at 30 px. The dirty area is the frame budget's real
+   currency. Six
    sampled frames showed no tear, and 24.5 ms of transfer cannot be protected by
    vsync anyway. `components/app_display/app_display.c` carries that decision.
    The tick period is part of that budget: it is serviced once per render-loop
