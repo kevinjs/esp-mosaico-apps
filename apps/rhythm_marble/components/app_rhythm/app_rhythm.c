@@ -12,6 +12,7 @@
 #define GSP_BUNDLE_ENABLE_RAW_IDS
 #include "bundle_gsp.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 static const char *TAG = "app.rhythm";
 
@@ -24,6 +25,9 @@ static const char *TAG = "app.rhythm";
 #define APP_RHYTHM_ARC_HALF_W 1.6f
 #define APP_RHYTHM_RECT_MARGIN 4.0f
 #define APP_RHYTHM_BALL_RIM_W 3.5f
+/* Pixels of a merged rectangle that may be repainted for nothing: ~5000 px is
+ * ~2 ms of drawing, which is cheaper than the ~9 ms second present it avoids. */
+#define APP_RHYTHM_MERGE_WASTE_PX 5000
 
 /* The field is a Canvas: the renderer hands back only the dirty rows, so the
  * whole bowl is redrawn per region instead of being tracked as objects. */
@@ -39,6 +43,7 @@ struct app_rhythm {
     bool ball_rect_valid;
     float radius_cache[APP_RHYTHM_BANDS];
     uint32_t bands;
+    int64_t last_tick_us;
     esp_gsp_err_t last_error;
 };
 
@@ -320,11 +325,6 @@ static gsp_rect_t rect_union(gsp_rect_t a, gsp_rect_t b)
     };
 }
 
-static bool rects_touch(gsp_rect_t a, gsp_rect_t b)
-{
-    return a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2;
-}
-
 /* Tight bounds of the needle fan, so the dirty rect covers it instead of a
  * full-width band. The 60 degree fan is 205 px wide and 50 px tall. */
 static gsp_rect_t needle_bounds(const app_rhythm_model_t *model)
@@ -370,6 +370,13 @@ static void invalidate(struct app_rhythm *state, gsp_rect_t rect)
 static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
 {
     struct app_rhythm *state = ctx;
+    /* The timer runs on the render task, which can miss periods while a frame is
+     * being presented. Integrating the nominal period would then move the ball
+     * slower than the surface it is standing on, so take the real interval. */
+    const int64_t now_us = esp_timer_get_time();
+    const float dt = state->last_tick_us ? (float)(now_us - state->last_tick_us) * 1e-6f
+                                         : APP_RHYTHM_TICK_S;
+    state->last_tick_us = now_us;
     /* The producer may return false without filling the buffer, so zero it. */
     float bands[APP_RHYTHM_BANDS] = {0};
     const bool active = state->spectrum ? state->spectrum(bands, APP_RHYTHM_BANDS,
@@ -381,7 +388,7 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
         .active = active,
     };
     app_rhythm_model_set_spectrum(&state->model, &spectrum);
-    app_rhythm_model_step(&state->model, APP_RHYTHM_TICK_S);
+    app_rhythm_model_step(&state->model, dt);
 
     bool needles_moved = false;
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
@@ -406,14 +413,25 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
     state->ball_rect = ball;
     state->ball_rect_valid = true;
 
-    /* Each invalidation costs a TE-synced commit, so overlapping regions become
-     * one; otherwise the needle fan and the ball travel independently. */
-    if (needles_moved && rects_touch(needle, ball_union)) {
-        invalidate(state, rect_union(needle, ball_union));
-    } else {
-        if (needles_moved) {
+    /* A present costs ~9 ms whatever its area, while drawing costs ~0.5 us per
+     * pixel, so merging two regions is worth it as long as the union wastes less
+     * than that. The ball rides the tips most of the time, which makes the waste
+     * small; when it flies off, two presents are cheaper than one big repaint. */
+    if (needles_moved) {
+        const gsp_rect_t both = rect_union(needle, ball_union);
+        const int32_t both_px =
+            (int32_t)(both.x2 - both.x1) * (int32_t)(both.y2 - both.y1);
+        const int32_t used_px =
+            (int32_t)(needle.x2 - needle.x1) * (int32_t)(needle.y2 - needle.y1) +
+            (int32_t)(ball_union.x2 - ball_union.x1) *
+                (int32_t)(ball_union.y2 - ball_union.y1);
+        if (both_px - used_px <= APP_RHYTHM_MERGE_WASTE_PX) {
+            invalidate(state, both);
+        } else {
             invalidate(state, needle);
+            invalidate(state, ball_union);
         }
+    } else {
         invalidate(state, ball_union);
     }
 }

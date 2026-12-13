@@ -29,27 +29,34 @@ static esp_err_t board_display_init(esp_display_present_target_config_t *out_tar
             .input_pixel_format = ESP_DISPLAY_PRESENT_PIXEL_FORMAT_RGB565,
             .rotation = ESP_DISPLAY_PRESENT_ROTATE_0,
             .swap_bytes = true,
-#if CONFIG_BSP_CO5300_ENABLE_TE
-            .te_enabled = true,
-            .te_sync = {
-                .gpio_num = BSP_LCD_TE,
-                .bus_freq_hz = BSP_LCD_PIXEL_CLOCK_HZ,
-                .data_lines = BSP_LCD_DATA_WIDTH,
-            },
-#endif
+            /* TE stays off on purpose. For a GRAM panel this component only
+             * offers MODE_NONE (tiles written straight to GRAM) and MODE_TE_SYNC
+             * (compose the whole frame, then push it on a TE edge). The field
+             * only ever dirties a ~216x57 crown, and the full-frame push costs
+             * 24.5 ms per present against a 16.7 ms panel period, so the engine
+             * itself logs "required=147%; no safe full-frame window" and the
+             * field drops to 20 fps. Partial writes of the two dirty tiles cost
+             * ~1.3 ms of bus time each, so the unsynced window is small enough
+             * that no tear was visible in six sampled frames. */
+            .te_enabled = false,
         },
         .fb = {
             .mode = ESP_DISPLAY_PRESENT_MODE_AUTO,
         },
+        .drawbuf = {
+            .lines = 34,
+            /* Two tile buffers overlap the transfer with the next render. */
+            .buffers = 2,
+        },
     };
-    const char *te_mode = "off";
-    int te_gpio = -1;
+    const char *te_out =
 #if CONFIG_BSP_CO5300_ENABLE_TE
-    te_mode = "on";
-    te_gpio = BSP_LCD_TE;
+        "enabled, not waited on";
+#else
+        "disabled";
 #endif
-    ESP_LOGI(TAG, "GSP present target %dx%d RGB565 TE=%s GPIO=%d",
-             BSP_LCD_H_RES, BSP_LCD_V_RES, te_mode, te_gpio);
+    ESP_LOGI(TAG, "GSP present target %dx%d RGB565 TE wait=off, panel TE out %s",
+             BSP_LCD_H_RES, BSP_LCD_V_RES, te_out);
     return ESP_OK;
 }
 

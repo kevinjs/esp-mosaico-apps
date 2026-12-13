@@ -39,17 +39,20 @@ and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`
 
 ## Design notes: the traps this app is built around
 
-1. **Refresh stays at two tight rectangles per frame.** Per-needle invalidation
-   (the ESP32-S3 version's 48 bands) overflows LVGL's `LV_INV_BUF_SIZE` (32) and
-   every frame degrades to a full 480x480 repaint; with exactly 32 bands nothing
-   merges and the fragmented flushes ghost the needle ring. Here the field is a
-   Canvas with a direct draw callback, and only the needle fan and the ball are
-   invalidated, each unioned with its previous position. They are merged into one
-   rectangle when they touch, because every invalidation is a TE-synced commit.
-   The presenter advances 34 rows per commit (`drawbuf=34x1`,
-   `region_capacity=32640`), so rectangle height sets the frame rate: a 160-row
-   full-width band cost five commits and 19 fps, the current fan costs two and
-   renders 20-25 fps.
+1. **Frame rate is set by the present path, not by the dirty area.** Two tight
+   rectangles per frame (the needle fan and the ball) are merged into one present
+   whenever the union wastes under 5000 px, because a present costs ~9 ms whatever
+   its area and drawing costs ~0.5 us per pixel. Shrinking the crown did nothing
+   while TE sync was on: five presents per frame gave 19 fps and two gave 20.
+   The reason is in `esp_display_present`: for a GRAM panel the only modes are
+   `MODE_NONE` (tiles written straight to GRAM) and `MODE_TE_SYNC` (compose the
+   whole frame, then push it on a TE edge near). The full-frame push measures
+   `Ttx=24562 us` against `Tf=16764 us`, i.e. 147% of a panel period, so the
+   engine logs "no safe full-frame window" and the field runs at 20 fps. With the
+   TE wait off, the two dirty tiles go out as partial writes and the same code
+   renders 41 fps (24 ms per frame: 5.4 ms drawing, ~18 ms presenting). Six
+   sampled frames showed no tear, and 24.5 ms of transfer cannot be protected by
+   vsync anyway. `components/app_display/app_display.c` carries that decision.
 2. **Spectrum sampling sits immediately before the DMA write.** Sampling at the
    decoder/synth exit looks ahead by however much the ring holds (here up to
    ~2 s). `app_audio.c` pushes the block to the FFT queue in `feed_task`, right

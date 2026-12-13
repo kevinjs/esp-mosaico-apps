@@ -20,6 +20,16 @@ device. Keep both values: GSP defaults to no expansion, and the BSP's area round
 only handles LVGL. Existing generated applications must apply the same change
 to their device display configuration; updating the template does not patch them.
 
+The presenter runs with the TE wait **off** on this panel, and the Kconfig option
+still enables the panel's TE output (nothing consumes it). That is deliberate:
+`esp_display_present` only supports `MODE_NONE` and `MODE_TE_SYNC` for GRAM
+panels, and `MODE_TE_SYNC` composes the whole 480x480 frame and pushes it on a TE
+edge. Measured here, that push takes `Ttx=24562 us` against `Tf=16764 us` (147% of
+a panel period), so the presenter itself logs "no safe full-frame window" and a
+field that dirties a 216x57 crown drops to 20 fps. With the wait off the same
+field writes its two dirty tiles as partial transfers and renders 41 fps. Also set
+`drawbuf.buffers = 2` so a tile transfer overlaps the next render.
+
 After changing display initialization, verify partial refresh on the physical
 panel: repeated counter updates, the celebration animation, and scrolling in
 applications that provide it. Check for shifted pixels, corruption and stale

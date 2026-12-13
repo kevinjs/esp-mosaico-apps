@@ -42,15 +42,27 @@ Per-needle invalidation overflows LVGL's `LV_INV_BUF_SIZE` (32) and degrades eve
 frame to a full repaint; with exactly 32 entries nothing merges and the fragmented
 flushes ghost the ring. This component issues two tight rectangles instead: the
 needle fan and the ball, each unioned with its own previous position so a
-retracting needle or a moved ball repaints what it vacated. They are merged into
-one when they touch, because every invalidation costs a TE-synced commit.
+retracting needle or a moved ball repaints what it vacated.
 
-Measured on device: the presenter commits 34 rows at a time (`drawbuf=34x1`,
-`region_capacity=32640` bytes) at roughly 9-10 ms per commit, so rectangle height,
-not pixel count, sets the frame rate. The current geometry renders 20-25 fps.
-A 160-row full-width band cost five commits and dropped to 19 fps; keeping the fan
-short is what keeps the rate usable. The fan is now 205x50 px (it was 232x77 when
-the needles reached outwards).
+The two are merged into one present whenever the union wastes less than
+`APP_RHYTHM_MERGE_WASTE_PX` (5000 px) on pixels neither region needs: a present
+costs ~9 ms whatever its area, while drawing costs ~0.5 us per pixel. The ball
+rides the tips most of the time, so the waste is usually small.
+
+Measured on device (20 ms tick, 480x480 CO5300):
+
+| Work | Cost |
+| --- | --- |
+| Draw the 216x57 fan | 4.1 ms |
+| Draw the 44x39 ball | 1.3 ms |
+| One present | ~9 ms, independent of area |
+| Frame with the fan + ball dirty | ~24 ms, 41 fps |
+
+Frame rate is set by the present path, not by the dirty area: shrinking the crown
+from a 232x77 fan to 205x50 and going from five presents per frame to two moved the
+number only from 19 to 20 fps as long as TE sync was on. See the app README for the
+TE measurement that unlocked the current 41 fps.
+
 
 ## Drawing
 
