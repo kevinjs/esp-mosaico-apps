@@ -103,9 +103,17 @@ and the ball uploaded separately (~17k px a frame) the present path spends about
 1.1 us per pixel, roughly twice the 0.5 us the drawing half pays, so a rectangle a
 few thousand pixels too large is worth several frames a second: growing the fan's
 rect by seven pixels of radius, four rows, took the field from 42 to 35 fps. The
-rect therefore stops at the rim plus its margin, and the arc's halo is only ever
-drawn inside it — the outermost 3.5 px of the fade is clipped away, and asking for
-it costs six frames a second.
+rect therefore stops at the rim plus its margin, and the arc's halo ends inside that
+radius by construction rather than by clipping (`APP_RHYTHM_ARC_GLOW_OUT`, 3 px).
+
+That last point is a correctness rule, not only a budget one. The callback paints
+only inside the clip it is handed, so any ink that reaches past one clip and not
+another makes the same pixel a different colour depending on which rectangle drew it
+most recently. The ball's own 34x34 box is such a clip: with a seven-pixel outward
+glow it crossed the rim near the ball's orbit and left a bright patch of halo, and
+the ball's orange edge blended into it, which read as orange residue on the arc that
+survived until the fan happened to repaint there. Ink bounded by geometry cannot
+disagree with itself.
 
 The tick period is not free to choose. The timer runs on the render task, which
 services it once per loop, so a period that does not fit inside a frame is rounded
@@ -143,11 +151,11 @@ circles; at 1x the defect is not visible, only the 8x zoom shows the scallop.
 The rim is two things on one circle, and only one of them is bright. The full circle
 is a dim track showing where the reflection arc can travel; the fan's own span is
 drawn by `draw_rim_arc()` as the live surface: a 5.6 px core, a halo that falls off
-over the next 4 px, and a straight radial cut at each end, anti-aliased over one
-pixel, that lands on the end needle's own axis. The rail the comb stands on stays at
-background weight, because a lit rail buries the quiet needles and, worse, makes every
-stretch of the ring look live: the only thing this field's colour has to say is which
-arc catches.
+over 7 px inward and 3 px outward (`APP_RHYTHM_ARC_GLOW_IN` / `_OUT`), and a straight
+radial cut at each end, anti-aliased over one pixel, that lands on the end needle's
+own axis. The rail the comb stands on stays at background weight, because a lit rail
+buries the quiet needles and, worse, makes every stretch of the ring look live: the
+only thing this field's colour has to say is which arc catches.
 
 The ends were wrong twice before they were right, and both faults are worth keeping.
 A 7 degree fade was meant to avoid a chopped look, but the tail's small alphas step

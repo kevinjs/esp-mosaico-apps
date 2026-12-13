@@ -44,9 +44,11 @@ static void tilt_task(void *arg)
         float az = 0.0f;
         if (bsp_imu_get_accel(&ax, &ay, &az) == ESP_OK) {
             const float planar = sqrtf(ax * ax + ay * ay);
-            /* BMI270 is mounted with +z out of the screen and +y up it, while screen
-             * y grows downward, so world-down on the panel is (ax, -ay). */
-            float deg = atan2f(-ay, ax) * (180.0f / 3.14159265f);
+            /* The accelerometer reports "up": +z points out of the screen and +y up
+             * the panel. World-down on the panel - where a marble would roll, and
+             * where the fan has to hang - is (-ax, +ay) once screen y is counted
+             * downward, so its angle is atan2(ay, -ax). */
+            float deg = atan2f(ay, -ax) * (180.0f / 3.14159265f);
             if (deg < 0.0f) {
                 deg += 360.0f;
             }

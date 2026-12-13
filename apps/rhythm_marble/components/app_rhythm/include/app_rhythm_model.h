@@ -55,10 +55,20 @@ extern "C" {
  * that stretch is the one bright thing in the field and it is drawn heavier than the
  * track it sits on. */
 #define APP_RHYTHM_ARC_ACTIVE_HALF_W 2.8f
-/** Outside edge of the soft halo around the live stretch: it fades outward over the
- * last few pixels so the arc reads as glowing rather than as a wider stroke. The
- * halo ends with the arc at the fan's own ends, on the same straight radial cut. */
-#define APP_RHYTHM_ARC_GLOW_HALF_W 7.0f
+/** Reach of the soft halo around the live stretch, measured inward and outward
+ * from the rim: the core fades over these distances so the arc reads as glowing
+ * rather than as a wider stroke. The halo ends with the arc at the fan's own ends,
+ * on the same straight radial cut.
+ *
+ * The two reaches differ because the outward one is bounded by the dirty rectangle
+ * that carries the fan. The draw callback only paints inside the clip it is handed,
+ * so any ink that reaches past that rectangle is drawn by the wider clips and not
+ * by the tighter ones: the ball's own box crossing the rim left a bright patch of
+ * glow, and the orange rim blended into it, at every frame the ball passed. Inward
+ * the glow has room to fade over 7 px; outward it stops at 231.5, a hair inside the
+ * 232 the fan's rectangle reaches. */
+#define APP_RHYTHM_ARC_GLOW_IN 7.0f
+#define APP_RHYTHM_ARC_GLOW_OUT 3.0f
 #define APP_RHYTHM_ANGLE_MIN 60.0f
 #define APP_RHYTHM_ANGLE_MAX 120.0f
 /** Where the fan starts, and how long it takes to follow the device. The panel's

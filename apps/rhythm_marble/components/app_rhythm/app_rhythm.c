@@ -272,7 +272,8 @@ static void draw_ring(canvas_clip_t *clip, float radius, float half_width, uint1
 /* The live stretch of the rim: a solid core wider than the base track, with a soft
  * falloff outside it so the arc reads as glowing rather than as a painted band.
  * Core and halo are one pass, because a second scan over the same annulus costs more
- * than the blend it adds.
+ * than the blend it adds. The halo reaches further inward than outward; the header
+ * says why, and it is the reason the ink never depends on which clip draws it.
  *
  * Both ends are a straight radial cut, anti-aliased over one pixel by the cross
  * product against the end directions. A 7 degree fade was tried first and read as a
@@ -291,12 +292,13 @@ static void draw_rim_arc(canvas_clip_t *clip, const app_rhythm_model_t *model)
 {
     const float radius = APP_RHYTHM_BOWL_R;
     const float core = APP_RHYTHM_ARC_ACTIVE_HALF_W;
-    const float halo = APP_RHYTHM_ARC_GLOW_HALF_W;
     const uint16_t color = rgb(25, 211, 255);
-    const float reach = halo + 0.5f;
-    const float inner_sq = (radius - reach) * (radius - reach);
-    const float outer_sq = (radius + reach) * (radius + reach);
-    const float limit = radius + reach;
+    /* The half pixel turns the reach into an anti-aliased edge at zero alpha. */
+    const float reach_in = APP_RHYTHM_ARC_GLOW_IN + 0.5f;
+    const float reach_out = APP_RHYTHM_ARC_GLOW_OUT + 0.5f;
+    const float inner_sq = (radius - reach_in) * (radius - reach_in);
+    const float outer_sq = (radius + reach_out) * (radius + reach_out);
+    const float limit = radius + (reach_in > reach_out ? reach_in : reach_out);
     const float span = APP_RHYTHM_ANGLE_MAX - APP_RHYTHM_ANGLE_MIN;
     const float from = model->arc_deg - span * 0.5f;
     const float to = model->arc_deg + span * 0.5f;
@@ -324,7 +326,7 @@ static void draw_rim_arc(canvas_clip_t *clip, const app_rhythm_model_t *model)
     float uy = from_y;
     for (int i = 0; i <= samples; ++i) {
         for (int k = 0; k < 2; ++k) {
-            const float r = k == 0 ? limit : radius - reach;
+            const float r = k == 0 ? radius + reach_out : radius - reach_in;
             const float px = APP_RHYTHM_CX + ux * r;
             const float py = APP_RHYTHM_CY + uy * r;
             box_min_x = px < box_min_x ? px : box_min_x;
@@ -416,14 +418,17 @@ static void draw_rim_arc(canvas_clip_t *clip, const app_rhythm_model_t *model)
                 const float dx = (float)x + 0.5f - APP_RHYTHM_CX;
                 const float distance = sqrtf(dx * dx + dy_sq);
                 const float off = fabsf(distance - radius);
+                /* The halo ramps out to a different distance on each side of the rim,
+                 * so its slope changes where it meets the core. */
+                const float reach_side = distance < radius ? reach_in : reach_out;
                 float coverage = core + 0.5f - off;
                 if (coverage < 0.0f) {
                     coverage = 0.0f;
                 } else if (coverage > 1.0f) {
                     coverage = 1.0f;
                 }
-                if (off < halo) {
-                    const float soft = glow * (1.0f - off / halo);
+                if (off < reach_side) {
+                    const float soft = glow * (1.0f - off / reach_side);
                     coverage = soft > coverage ? soft : coverage;
                 }
                 if (coverage <= 0.0f) {
