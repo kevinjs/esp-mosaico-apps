@@ -234,23 +234,21 @@ on the needle's drawn end; away from the needles the rail's limit does the same 
 read.
 
 The ball is pushed back out unconditionally, because the surface also moves by
-itself and can swallow the ball between two frames. The rim stays as a
-non-reflecting backstop so a collapsing valley cannot leak the ball out.
+itself and can swallow the ball between two frames. The rim is a mirror backstop as
+well, so a collapsing valley cannot leak the ball out.
 
-Physics sub-steps are capped at 4 px of travel so a fast ball cannot skip a single
-loud tip. Gravity is 220 px/s² with restitution 0.96, and speed is capped at
-280 px/s. Energy comes from exactly two places, and neither is constant:
+There is no gravity. The ball flies in straight lines at
+`APP_RHYTHM_BALL_START_SPEED` (170 px/s), and a contact is a mirror and nothing else:
+the tangential velocity is untouched and the normal component flips, so the ball
+leaves with the speed it arrived with and the needle's own slope is the only thing
+that decides where it goes. Speed is still capped at 280 px/s as a guard, and physics
+sub-steps are capped at 4 px of travel so a 170 px/s ball cannot skip a whole needle
+between two steps.
 
-- the band under the contact point, through `APP_RHYTHM_BOUNCE_KICK` (130 px/s)
-  scaled by that band's amplitude, so a quiet needle barely moves the ball and a
-  loud one throws it. An earlier constant per-contact impulse (`BOUNCE_BASE`)
-  accumulated over the several contacts a second the bowl sees and left the ball
-  orbiting the rim, which read as the ball twitching instead of flying;
-- the wall's own inward speed: the largest amplitude step of the frame times the
-  tip travel, divided by `dt`, capped at 120 px/s. A beat that yanks the tips in
-  hands that speed to the ball.
-
-There is no minimum speed floor on contact. Restitution alone returns less than
-gravity put in, so without the kick the ball settles into one groove; with the
-kick it leaves at a speed the music chose, and a floor of 180 px/s mostly made it
-too fast. The ball is drawn last, so it simply occludes whatever passes under it.
+Two earlier versions put energy into the contact and both read wrong. A constant
+per-contact impulse accumulated over the several contacts a second the bowl sees and
+left the ball orbiting the rim, which looked like twitching. A kick scaled by the
+band under the contact point, plus the wall's own inward speed, made the direction
+depend on the music rather than on the surface the ball hit. Mirror-only also means
+the field has no rest state: the ball never settles, because nothing is taking energy
+out.

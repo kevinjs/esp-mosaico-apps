@@ -90,8 +90,6 @@ typedef struct {
     float amp[APP_RHYTHM_BANDS];    /*!< Smoothed band amplitude, 0..1 */
     float radius[APP_RHYTHM_BANDS]; /*!< Needle tip radius at each band */
     float tip_min;                  /*!< Deepest tip radius, the collision gate */
-    float wall_amp;                 /*!< Largest inward amp step since the last
-                                     *   physics step; drives the wall speed */
     float arc_deg;                  /*!< Centre of the fan, screen degrees */
     float ball_x;
     float ball_y;
@@ -102,7 +100,8 @@ typedef struct {
     bool primed;  /*!< False until the first spectrum arrives */
 } app_rhythm_model_t;
 
-/** Resets the bowl to rest with the ball dropped above its lowest point. */
+/** Resets the bowl to rest and sends the ball off across the field at its constant
+ * `START_SPEED`. */
 void app_rhythm_model_init(app_rhythm_model_t *model);
 
 /** Angle in degrees of one needle, laid out across the fan's span around
@@ -120,8 +119,9 @@ float app_rhythm_model_radius_at(const app_rhythm_model_t *model, float angle_de
 void app_rhythm_model_set_spectrum(app_rhythm_model_t *model,
                                    const app_rhythm_spectrum_t *spectrum);
 
-/** Advances gravity and the collisions (the rim circle plus every drawn needle
- * capsule) by dt seconds, clamped to 1..100 ms. */
+/** Advances the ball's straight-line flight and the collisions (the rim circle plus
+ * every drawn needle capsule) by dt seconds, clamped to 1..100 ms. There is no
+ * gravity: a contact mirrors the ball and keeps its speed. */
 void app_rhythm_model_step(app_rhythm_model_t *model, float dt);
 
 #ifdef __cplusplus

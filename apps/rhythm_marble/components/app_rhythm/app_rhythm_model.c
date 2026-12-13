@@ -5,25 +5,19 @@
 #include <math.h>
 #include <string.h>
 
-#define APP_RHYTHM_GRAVITY 220.0f
-#define APP_RHYTHM_RESTITUTION 0.96f
-#define APP_RHYTHM_DRAG 0.9995f
-/* Normal impulse a fully lit needle adds to a contact, px/s. The band under the
- * contact point is the only energy source on purpose: a constant per-contact
- * impulse accumulates over the several contacts a second the bowl sees and the
- * ball ends up orbiting the rim instead of falling back into the crown. */
-#define APP_RHYTHM_BOUNCE_KICK 130.0f
+/* The ball flies in straight lines: there is no gravity, so a contact only has to
+ * answer the surface. Reflection is specular and keeps the speed the ball arrived
+ * with, which is what makes the field readable: the angle it leaves at is decided by
+ * the needle it hit and nothing else. `START_SPEED` is therefore the speed the ball
+ * runs at for the life of the field. */
+#define APP_RHYTHM_BALL_START_SPEED 170.0f
 #define APP_RHYTHM_MAX_SPEED 280.0f
 #define APP_RHYTHM_GAMMA 1.5f
 #define APP_RHYTHM_ATTACK 0.55f
 #define APP_RHYTHM_RELEASE 0.18f
 #define APP_RHYTHM_SLOPE 0.12f
 #define APP_RHYTHM_SUBSTEP_PX 4.0f
-#define APP_RHYTHM_WALL_SPEED_MAX 120.0f
 #define APP_RHYTHM_DEG_PER_RAD 57.2957795f
-/* Tip travel per unit of amplitude, used to turn a per-frame amplitude step into
- * the inward wall speed the ball inherits. */
-#define APP_RHYTHM_TIP_SPAN (APP_RHYTHM_NEEDLE_REST_R - APP_RHYTHM_NEEDLE_PEAK_R)
 
 float app_rhythm_needle_angle(const app_rhythm_model_t *model, int index)
 {
@@ -80,7 +74,7 @@ void app_rhythm_model_init(app_rhythm_model_t *model)
     model->arc_deg = APP_RHYTHM_ARC_CENTER_DEG;
     model->ball_x = APP_RHYTHM_CX;
     model->ball_y = APP_RHYTHM_CY + APP_RHYTHM_BOWL_R - APP_RHYTHM_BALL_R - 70.0f;
-    model->ball_vx = 90.0f;
+    model->ball_vx = APP_RHYTHM_BALL_START_SPEED;
 }
 
 float app_rhythm_model_radius_at(const app_rhythm_model_t *model, float angle_deg)
@@ -111,7 +105,6 @@ void app_rhythm_model_set_spectrum(app_rhythm_model_t *model,
     if (!model) {
         return;
     }
-    model->wall_amp = 0.0f;
     if (!spectrum || !spectrum->bands || spectrum->count <= 0) {
         return;
     }
@@ -144,9 +137,6 @@ void app_rhythm_model_set_spectrum(app_rhythm_model_t *model,
         /* Amplitude pulls the tip toward the centre; the tail stays on the rail. */
         model->radius[i] = APP_RHYTHM_NEEDLE_REST_R +
                            next * (APP_RHYTHM_NEEDLE_PEAK_R - APP_RHYTHM_NEEDLE_REST_R);
-        if (next - previous > model->wall_amp) {
-            model->wall_amp = next - previous;
-        }
         model->energy = next > model->energy ? next : model->energy;
     }
     /* The collision gate needs the deepest tip of the whole fan, including bands
@@ -169,10 +159,10 @@ static void reflect_off_wall(float *position, float *velocity, float low, float 
 {
     if (*position < low) {
         *position = low;
-        *velocity = fabsf(*velocity) * APP_RHYTHM_RESTITUTION;
+        *velocity = fabsf(*velocity);
     } else if (*position > high) {
         *position = high;
-        *velocity = -fabsf(*velocity) * APP_RHYTHM_RESTITUTION;
+        *velocity = -fabsf(*velocity);
     }
 }
 
@@ -191,7 +181,7 @@ static void clamp_speed(app_rhythm_model_t *model)
  *
  * This is the whole point of the field: the needles are both what is drawn and
  * what the ball hits, so a loud frame moves the surface and the ball leaves at an
- * angle nobody can predict. Four details matter:
+ * angle nobody can predict. Three details matter:
  *
  *  - the surface is each needle's own capsule, tail on the floating layer's base
  *    and cap on the tip, not the polyline between neighbouring tips. The polyline
@@ -203,12 +193,15 @@ static void clamp_speed(app_rhythm_model_t *model)
  *    slope and looks like it passed through;
  *  - the contact distance carries the drawn needle's half width, so the ball
  *    stops on the visible end of the needle instead of one half-width short of
- *    it;
- *  - the ball leaves with the wall's own inward speed plus a kick scaled by the
- *    local band, because restitution alone only returns what gravity put in and
- *    the ball would chatter in place.
+ *    it.
+ *
+ * A contact is a mirror and nothing else: the tangential velocity is untouched and
+ * the normal part flips, so the ball leaves with the speed it arrived with and the
+ * needle's own slope is the only thing that decides where it goes. The band under
+ * the contact deliberately contributes no impulse; a contact is also positional,
+ * because the surface moves by itself and can swallow the ball between two frames.
  */
-static bool collide_needles(app_rhythm_model_t *model, float contact_r, float wall_speed)
+static bool collide_needles(app_rhythm_model_t *model, float contact_r)
 {
     float best_d2 = contact_r * contact_r;
     float best_qx = 0.0f;
@@ -266,13 +259,10 @@ static bool collide_needles(app_rhythm_model_t *model, float contact_r, float wa
 
     const float normal_speed = model->ball_vx * nx + model->ball_vy * ny;
     if (normal_speed < 0.0f) {
-        /* Moving into the surface: leave with restitution, plus whatever the wall
-         * itself is doing and a kick from the band under the contact point. */
-        const float outward = -APP_RHYTHM_RESTITUTION * normal_speed + wall_speed +
-                              APP_RHYTHM_BOUNCE_KICK * model->amp[best];
-        model->ball_vx += (outward - normal_speed) * nx;
-        model->ball_vy += (outward - normal_speed) * ny;
-        clamp_speed(model);
+        /* Moving into the surface: mirror the normal component and leave the
+         * tangential one alone, so the angle out is the angle in. */
+        model->ball_vx -= 2.0f * normal_speed * nx;
+        model->ball_vy -= 2.0f * normal_speed * ny;
         ++model->bounces;
     }
     model->ball_x = best_qx + nx * contact_r;
@@ -280,10 +270,8 @@ static bool collide_needles(app_rhythm_model_t *model, float contact_r, float wa
     return true;
 }
 
-static void integrate(app_rhythm_model_t *model, float dt, float wall_speed)
+static void integrate(app_rhythm_model_t *model, float dt)
 {
-    model->ball_vy += APP_RHYTHM_GRAVITY * dt;
-    model->ball_vx *= APP_RHYTHM_DRAG;
     model->ball_x += model->ball_vx * dt;
     model->ball_y += model->ball_vy * dt;
 
@@ -304,14 +292,14 @@ static void integrate(app_rhythm_model_t *model, float dt, float wall_speed)
      * boundary the ball can pop across. The gate skips the walk while the ball
      * cannot possibly reach the deepest cap. */
     if (distance >= model->tip_min - contact_r - 1.0f) {
-        (void)collide_needles(model, contact_r, wall_speed);
+        (void)collide_needles(model, contact_r);
         dx = model->ball_x - APP_RHYTHM_CX;
         dy = model->ball_y - APP_RHYTHM_CY;
         distance = sqrtf(dx * dx + dy * dy);
     }
-    /* Backstop without a bounce: the rim is a hard circle, so a collapsing valley
-     * can never leak the ball out through the arc, and it bounces like the wall it
-     * is where there are no needles. */
+    /* Backstop: the rim is a hard circle, so a collapsing valley can never leak the
+     * ball out through the arc, and it mirrors like the wall it is where there are
+     * no needles. */
     if (distance > limit && distance > 0.001f) {
         const float nx = dx / distance;
         const float ny = dy / distance;
@@ -319,8 +307,8 @@ static void integrate(app_rhythm_model_t *model, float dt, float wall_speed)
         model->ball_y = APP_RHYTHM_CY + ny * limit;
         const float normal_speed = model->ball_vx * nx + model->ball_vy * ny;
         if (normal_speed > 0.0f) {
-            model->ball_vx -= (1.0f + APP_RHYTHM_RESTITUTION) * normal_speed * nx;
-            model->ball_vy -= (1.0f + APP_RHYTHM_RESTITUTION) * normal_speed * ny;
+            model->ball_vx -= 2.0f * normal_speed * nx;
+            model->ball_vy -= 2.0f * normal_speed * ny;
             ++model->bounces;
         }
     }
@@ -338,17 +326,13 @@ void app_rhythm_model_step(app_rhythm_model_t *model, float dt)
         return;
     }
     dt = dt > 0.1f ? 0.1f : dt;
-    /* How fast the surface itself is moving inward, in px/s. A beat that pulls the
-     * tips in this fast hands that speed to the ball on contact. */
-    float wall_speed = model->wall_amp * APP_RHYTHM_TIP_SPAN / dt;
-    wall_speed = wall_speed > APP_RHYTHM_WALL_SPEED_MAX ? APP_RHYTHM_WALL_SPEED_MAX : wall_speed;
     /* A needle segment is only 4.6 px long, so a step longer than that can jump
-     * over a single loud tip and miss the bounce that tip was supposed to give. */
+     * over a single tip and miss the bounce that tip was supposed to give. */
     const float travel = sqrtf(model->ball_vx * model->ball_vx +
                                model->ball_vy * model->ball_vy) * dt;
     int steps = (int)(travel / APP_RHYTHM_SUBSTEP_PX) + 1;
     steps = steps > 8 ? 8 : steps;
     for (int i = 0; i < steps; ++i) {
-        integrate(model, dt / (float)steps, wall_speed);
+        integrate(model, dt / (float)steps);
     }
 }
