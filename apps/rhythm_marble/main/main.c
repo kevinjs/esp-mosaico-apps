@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "app_audio.h"
 #include "app_config.h"
 #include "app_display.h"
-#include "app_hello.h"
+#include "app_rhythm.h"
 #include "esp_iris.h"
 #include "esp_log.h"
 #include "iris_ota_support.h"
@@ -16,7 +17,7 @@ static const char *TAG = "rhythm_marble";
 /* The composition root retains owned handles, never controller internals. */
 static struct {
     esp_gsp_handle_t ui;
-    app_hello_handle_t controller;
+    app_rhythm_handle_t rhythm;
 } application;
 
 void app_main(void)
@@ -27,12 +28,11 @@ void app_main(void)
     iris_ota_support_start();
 
     /* Provision shared credentials in Vibe Mode; consume them through app_config.
-     * This example reads saved configuration. Networking owns connection policy. */
+     * This application only reports availability; networking owns connection policy. */
     app_config_wifi_t wifi;
     const esp_err_t wifi_err = app_config_load_wifi(&wifi);
     if (wifi_err == ESP_OK) {
         ESP_LOGI(TAG, "Shared Wi-Fi configuration available");
-        /* A device networking component can consume wifi here before it is cleared. */
     } else if (wifi_err == ESP_ERR_NVS_NOT_FOUND) {
         ESP_LOGI(TAG, "Wi-Fi unconfigured; set it up in Vibe Mode");
     } else {
@@ -53,11 +53,21 @@ void app_main(void)
         ESP_LOGE(TAG, "Display unavailable (0x%x); Recovery RPC remains active", display_err);
         return;
     }
+    /* Rendered-fps evidence every 5 s; drop this when the field is stable. */
+    display.perf_log = true;
     ESP_ERROR_CHECK(iris_screen_mirror_init());
     ESP_ERROR_CHECK(esp_gsp_esp_lcd_start(&config, &display, &application.ui));
     ESP_ERROR_CHECK(iris_screen_mirror_attach(application.ui));
-    ESP_ERROR_CHECK(app_hello_create(application.ui, &application.controller));
+
+    /* Audio starts first so the first rendered frames already carry spectrum.
+     * A silent device still shows the bowl and the bouncing ball. */
+    const esp_err_t audio_err = app_audio_start();
+    if (audio_err != ESP_OK) {
+        ESP_LOGE(TAG, "Audio unavailable (0x%x); field runs silent", audio_err);
+    }
+    ESP_ERROR_CHECK_WITHOUT_ABORT(
+        app_rhythm_create(application.ui, app_audio_spectrum, NULL, &application.rhythm));
     /* GSP retains the callback context. Device UI/controller live until reboot;
-     * teardown requires quiescing GSP before app_hello_destroy(), then closing UI. */
-    ESP_LOGI(TAG, "GSP Hello World ready");
+     * teardown requires quiescing GSP before app_rhythm_destroy(), then closing UI. */
+    ESP_LOGI(TAG, "Rhythm marble ready");
 }

@@ -4,7 +4,8 @@ Adapts the BSP panel and optional touch to GSP's display configuration. It owns
 application display policy (RGB565, byte order, rotation, TE and render alignment),
 not UI behavior.
 The public dependency is ESP-GSP; BSP, display-present, LCD and logging are private
-implementation dependencies. There is no dependency on `app_hello` or `main`.
+implementation dependencies. There is no dependency on `app_rhythm`, `app_audio` or
+`main`.
 
 ```c
 esp_gsp_esp_lcd_config_t display;

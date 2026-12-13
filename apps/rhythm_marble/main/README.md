@@ -1,14 +1,14 @@
 # main: device composition root
 
 Initializes platform services, starts Recovery, reads shared Wi-Fi configuration,
-loads the UI bundle, prepares the display, starts GSP and attaches the application
-controller, in that order. It contains no input handling, animation or drawing
+loads the UI bundle, prepares the display, starts GSP, starts audio and attaches the
+ball field, in that order. It contains no input handling, animation or drawing
 rules and exports no headers.
 
-Private dependencies: `app_config`, `app_display`, `app_hello`, Iris, Recovery,
-bundle loading, screen mirroring, Mbed TLS, NVS and logging. Shared product/platform
-components retain their names. Central dependency pins/overrides live in
-`idf_component.yml`.
+Private dependencies: `app_audio`, `app_config`, `app_display`, `app_rhythm`, Iris,
+Recovery, bundle loading, screen mirroring, Mbed TLS, NVS and logging. Shared
+product/platform components retain their names. Central dependency pins/overrides
+live in `idf_component.yml`.
 
 ESP-IDF invokes `app_main()` once in task context; it takes no parameters and
 returns after startup. Its private composition context retains only owned opaque
