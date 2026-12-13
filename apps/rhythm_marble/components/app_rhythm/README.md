@@ -96,14 +96,14 @@ by its distance to the segment, `draw_ball()` anti-aliases both the rim and the
 body edge, and `fill_field()` only pays a square root in the one-pixel band around
 the rim. Hard `put_pixel` writes made every diagonal needle a visible staircase.
 
-The rim arc is a fixed circle: it is drawn as 47 capsules chained at a constant
-`APP_RHYTHM_BOWL_R`, so the chord error is 0.01 px and the stroke never depends on
-the band values. The rail inside it is chained the same way but around the whole
-circle, 96 segments of 3.75 degrees, which keeps its 0.1 px chord error under the
-stroke's own anti-aliasing. An earlier version connected the needle *tips* with a
-polyline, which turned the arc into a moving zigzag: measured on the device, the
-per-column stroke radius now stays within 204.4..205.9 px against a 205 px design
-radius.
+Both rings are fixed circles drawn by `draw_ring()` as 96 capsules of 3.75 degrees,
+which keeps the 0.12 px chord error under the stroke's own anti-aliasing. The rim is
+the only coloured surface and it closes: it is the play area's boundary all the way
+round, and the ball stays inside its inner edge. The rail is the same ring 7 px
+smaller, so the band between them is a constant width. An earlier version built the
+rim from 47 capsules spanning the fan only and connected the needle *tips* with a
+polyline, which turned the arc into a moving zigzag; the ring never depends on the
+band values now.
 
 ## Model notes
 
@@ -113,11 +113,11 @@ slope limit per frame. Two normalizers were tried and removed: a global gain
 amplified every band to its maximum, and a per-band auto-range collapsed to zero on
 a steady loop.
 
-The ball rolls on the rim arc and on the 48 needle capsules. Each capsule is the
-wall the renderer draws: tail on the floating layer's base, rounded cap on the tip,
-half width `APP_RHYTHM_NEEDLE_HALF_W`. The same `radius[]` array feeds the drawing
-and the collision, and both compute the endpoints with the same `cosf`/`sinf`, so
-what you see is literally what the ball hits. Four details make the contact behave:
+The ball rolls on the rail and on the 48 needle capsules. Each capsule is the wall
+the renderer draws: tail on the rail, rounded cap on the tip, half width
+`APP_RHYTHM_NEEDLE_HALF_W`. The same `radius[]` array feeds the drawing and the
+collision, and both compute the endpoints with the same `cosf`/`sinf`, so what you
+see is literally what the ball hits. Four details make the contact behave:
 
 - the wall is **each needle's own capsule**, not the polyline between neighbouring
   tips. The polyline is a chord that spans the gap between two needles, so where

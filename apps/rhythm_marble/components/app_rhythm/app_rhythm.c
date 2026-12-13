@@ -21,9 +21,9 @@ static const char *TAG = "app.rhythm";
 #define APP_RHYTHM_DEG_PER_RAD 0.0174532925f
 #define APP_RHYTHM_RECT_MARGIN 4.0f
 #define APP_RHYTHM_BALL_RIM_W 3.5f
-/* Segments of the rail ring: 3.75 degrees each, i.e. a 0.1 px chord error at the
- * rail radius, so it reads as a circle and not as a polygon. */
-#define APP_RHYTHM_RAIL_SEGMENTS 96
+/* Segments of a ring: 3.75 degrees each, i.e. a 0.1 px chord error at the rim
+ * radius, so a ring reads as a circle and not as a polygon. */
+#define APP_RHYTHM_RING_SEGMENTS 96
 /* Pixels of a merged rectangle that may be repainted for nothing: ~5000 px is
  * ~2 ms of drawing, which is cheaper than the ~9 ms second present it avoids. */
 #define APP_RHYTHM_MERGE_WASTE_PX 5000
@@ -216,35 +216,33 @@ static uint16_t needle_color(float amplitude)
     return rgb((uint8_t)r, (uint8_t)g, (uint8_t)b);
 }
 
-/* The layer's floor: a dim full circle the ball rides on. It is chained like the
- * rim so the band between the two stays exactly NEEDLE_GAP wide everywhere,
- * including past the ends of the fan; that band is what makes the comb read as a
- * layer floating on the arc rather than as teeth cut into it. */
-static void draw_rail(canvas_clip_t *clip)
+/* A closed ring chained from capsules. Both circles are drawn this way: the rim is
+ * the play area's boundary and the rail is the layer the ball and the comb sit on,
+ * and drawing them from the same code keeps the band between them a constant
+ * NEEDLE_GAP wide. */
+static void draw_ring(canvas_clip_t *clip, float radius, float half_width, uint16_t color)
 {
-    const uint16_t color = rgb(20, 82, 100);
-    const float step = 6.2831853f / (float)APP_RHYTHM_RAIL_SEGMENTS;
+    const float step = 6.2831853f / (float)APP_RHYTHM_RING_SEGMENTS;
     const float step_c = cosf(step);
     const float step_s = sinf(step);
-    float vx = APP_RHYTHM_NEEDLE_BASE_R;
+    float vx = radius;
     float vy = 0.0f;
-    for (int i = 0; i < APP_RHYTHM_RAIL_SEGMENTS; ++i) {
+    for (int i = 0; i < APP_RHYTHM_RING_SEGMENTS; ++i) {
         const float next_x = vx * step_c - vy * step_s;
         const float next_y = vx * step_s + vy * step_c;
         draw_capsule(clip, APP_RHYTHM_CX + vx, APP_RHYTHM_CY + vy,
-                     APP_RHYTHM_CX + next_x, APP_RHYTHM_CY + next_y,
-                     APP_RHYTHM_NEEDLE_HALF_W, color);
+                     APP_RHYTHM_CX + next_x, APP_RHYTHM_CY + next_y, half_width, color);
         vx = next_x;
         vy = next_y;
     }
 }
 
-/* The rim arc is a fixed circle and must stay one, and the rail inside it is the
- * same shape at NEEDLE_GAP. Needles go last so their bases merge into the rail. */
+/* The rim is the only coloured surface and closes the play area; the rail is its
+ * dimmer lip, and the needles stand on the rail. The ring goes last so its stroke
+ * covers the rail's outer tail where they meet at the fan's ends. */
 static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
 {
-    const uint16_t arc_color = rgb(25, 211, 255);
-    draw_rail(clip);
+    draw_ring(clip, APP_RHYTHM_NEEDLE_BASE_R, APP_RHYTHM_NEEDLE_HALF_W, rgb(20, 82, 100));
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         const float angle = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
         const float dir_x = cosf(angle);
@@ -256,19 +254,7 @@ static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
         draw_capsule(clip, base_x, base_y, tip_x, tip_y, APP_RHYTHM_NEEDLE_HALF_W,
                      needle_color(model->amp[i]));
     }
-    float previous_x = 0.0f;
-    float previous_y = 0.0f;
-    for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
-        const float angle = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
-        const float arc_x = APP_RHYTHM_CX + cosf(angle) * APP_RHYTHM_BOWL_R;
-        const float arc_y = APP_RHYTHM_CY + sinf(angle) * APP_RHYTHM_BOWL_R;
-        if (i > 0) {
-            draw_capsule(clip, previous_x, previous_y, arc_x, arc_y,
-                         APP_RHYTHM_ARC_HALF_W, arc_color);
-        }
-        previous_x = arc_x;
-        previous_y = arc_y;
-    }
+    draw_ring(clip, APP_RHYTHM_BOWL_R, APP_RHYTHM_ARC_HALF_W, rgb(25, 211, 255));
 }
 
 /* Two-tone disc with both edges anti-aliased: the outer rim fades into the

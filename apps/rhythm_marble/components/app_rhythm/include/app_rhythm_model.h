@@ -17,25 +17,25 @@ extern "C" {
 #define APP_RHYTHM_FIELD_W 480
 #define APP_RHYTHM_FIELD_H 480
 
-/** Bowl geometry in canvas coordinates (y grows downward). The rim circle is both
- * the collision surface and the stationary arc the needles hang from: the ball
- * rolls inside it and the needles reach from the rim toward the centre, so the
- * rim itself never moves with the music. CY +/- BOWL_R = 35..445, inside the
- * 480 px canvas. The fan spans 60 degrees. */
+/** Bowl geometry in canvas coordinates (y grows downward). The rim circle is the
+ * play area's boundary and the only coloured surface: it is drawn as a closed ring
+ * all the way round, and the ball stays inside its inner edge. The needles hang
+ * from a rail a few pixels inside it and span 60 degrees at the bottom.
+ * CY +/- BOWL_R = 12..468, inside the 480 px canvas. */
 #define APP_RHYTHM_CX 240.0f
 #define APP_RHYTHM_CY 240.0f
-#define APP_RHYTHM_BOWL_R 205.0f
+#define APP_RHYTHM_BOWL_R 228.0f
 #define APP_RHYTHM_BALL_R 16.0f
-/** The needle layer floats above the arc. Tails sit `NEEDLE_GAP` inside the rim
- * stroke on a rail ring drawn all the way round, and every needle keeps
+/** The needle layer floats above the ring. Tails sit `NEEDLE_GAP` inside the rim
+ * stroke on a dim rail ring drawn all the way round, and every needle keeps
  * `NEEDLE_REST_LEN` of visible length, so the comb and the ball it carries are one
  * layer resting on the rim instead of teeth cut into it. The ball rides the rail,
  * not the rim: without that the layer's ends would be radial walls and a ball
- * rolling along the arc could never get into the fan. */
+ * rolling along the ring could never get into the fan. */
 #define APP_RHYTHM_NEEDLE_GAP 7.0f
 #define APP_RHYTHM_NEEDLE_REST_LEN 3.0f
 /** Tip radius of a fully lit band. */
-#define APP_RHYTHM_NEEDLE_PEAK_R 175.0f
+#define APP_RHYTHM_NEEDLE_PEAK_R 192.0f
 /** The rail the needles stand on, drawn as a dim full circle inside the rim. */
 #define APP_RHYTHM_NEEDLE_BASE_R (APP_RHYTHM_BOWL_R - APP_RHYTHM_NEEDLE_GAP)
 /** Tip radius of a band at rest. */
