@@ -28,7 +28,7 @@ static const char *TAG = "app.audio";
 #define AUDIO_RING_FALLBACK_BYTES (32 * 1024)
 #define AUDIO_PREFILL_BYTES (48 * 1024)
 #define AUDIO_RECEIVE_TIMEOUT_MS 50
-#define AUDIO_VOLUME 45
+#define AUDIO_VOLUME 30
 #define AUDIO_TWO_PI 6.28318530717959f
 
 /* 120 BPM, 16th notes: one step is 6000 frames at 48 kHz. */

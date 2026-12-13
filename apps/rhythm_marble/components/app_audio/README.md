@@ -43,6 +43,10 @@ interleaved stereo staging before the codec call chain.
 
 - The codec opens at volume 0 and is unmuted only after the prefill threshold, so
   the first stall is not an audible pop.
+- Output level is `AUDIO_VOLUME` (30 on the codec's 0..100 scale) and is set once
+  when the ring is up, with no ramp. The synth is a debug source, and 45 was loud
+  enough on the device speaker to be the first thing the field says; 30 keeps the
+  music under the ball.
 - `app_audio_start()` logs and returns an error instead of aborting; the field then
   runs silent because `app_audio_fft_read()` reports stale data.
 - The FFT queue drops backlog instead of replaying it, and bands older than
