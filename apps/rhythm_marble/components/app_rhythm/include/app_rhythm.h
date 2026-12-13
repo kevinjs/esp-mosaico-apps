@@ -23,8 +23,7 @@ typedef struct {
     float ball_x;
     float ball_y;
     float energy; /*!< Peak band amplitude of the last frame, 0..1 */
-    uint32_t needle_bands; /*!< Canvas dirty rects issued for the needle fan */
-    uint32_t ball_bands;   /*!< Canvas dirty rects issued for the ball */
+    uint32_t bands; /*!< Canvas dirty rects issued, one per tick */
     esp_gsp_err_t last_error;
 } app_rhythm_snapshot_t;
 

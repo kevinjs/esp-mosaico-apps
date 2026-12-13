@@ -15,7 +15,8 @@
       "y": 0,
       "w": 480,
       "h": 400,
-      "image": "field_placeholder.svg",
+      "image": "field_placeholder.png",
+      "codec": "rle16",
       "bind": "field"
     },
     {

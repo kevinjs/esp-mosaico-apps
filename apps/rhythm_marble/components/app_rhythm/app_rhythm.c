@@ -36,8 +36,7 @@ struct app_rhythm {
     float ball_bottom;
     float radius_cache[APP_RHYTHM_BANDS];
     uint32_t shown_score;
-    uint32_t needle_bands;
-    uint32_t ball_bands;
+    uint32_t bands;
     esp_gsp_err_t last_error;
 };
 
@@ -278,27 +277,31 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
         state->radius_cache[i] = state->model.radius[i];
     }
 
+    /* One band per tick. A second invalidation costs another TE-synced commit
+     * cycle, which caps the render rate long before the pixel count does; the
+     * panel only advances 34 rows per partition. The band is the union of the
+     * previous and current needle extents plus both ball positions, so a moved
+     * ball or a shrinking needle never leaves a ghost behind. */
+    float top = state->needle_top;
+    float bottom = state->needle_bottom;
     if (needles_moved) {
-        float top = 0.0f;
-        float bottom = 0.0f;
-        needle_range(&state->model, &top, &bottom);
-        /* Union with the previous band so the vacated rows are repainted too. */
-        const gsp_rect_t rect = band_rect(fminf(top, state->needle_top),
-                                          fmaxf(bottom, state->needle_bottom));
-        invalidate_band(state, rect);
-        state->needle_top = top;
-        state->needle_bottom = bottom;
-        ++state->needle_bands;
+        float needle_top = 0.0f;
+        float needle_bottom = 0.0f;
+        needle_range(&state->model, &needle_top, &needle_bottom);
+        top = fminf(top, needle_top);
+        bottom = fmaxf(bottom, needle_bottom);
+        state->needle_top = needle_top;
+        state->needle_bottom = needle_bottom;
     }
 
     const float ball_top = state->model.ball_y - APP_RHYTHM_BALL_R;
     const float ball_bottom = state->model.ball_y + APP_RHYTHM_BALL_R;
-    const gsp_rect_t ball_rect = band_rect(fminf(ball_top, state->ball_top),
-                                           fmaxf(ball_bottom, state->ball_bottom));
-    invalidate_band(state, ball_rect);
+    top = fminf(top, fminf(ball_top, state->ball_top));
+    bottom = fmaxf(bottom, fmaxf(ball_bottom, state->ball_bottom));
     state->ball_top = ball_top;
     state->ball_bottom = ball_bottom;
-    ++state->ball_bands;
+    invalidate_band(state, band_rect(top, bottom));
+    ++state->bands;
 
     update_score(state);
 }
@@ -317,11 +320,12 @@ esp_gsp_err_t app_rhythm_create(esp_gsp_handle_t ui, app_rhythm_spectrum_fn spec
     state->ui = ui;
     state->spectrum = spectrum;
     state->spectrum_ctx = spectrum_ctx;
-    state->needle_top = (float)APP_RHYTHM_FIELD_H;
-    state->needle_bottom = 0.0f;
-    state->ball_top = APP_RHYTHM_CY;
-    state->ball_bottom = APP_RHYTHM_CY;
     app_rhythm_model_init(&state->model);
+    /* Seed the band from the resting fan and ball so the first tick unions with
+     * real extents instead of a sentinel covering the whole canvas. */
+    needle_range(&state->model, &state->needle_top, &state->needle_bottom);
+    state->ball_top = state->model.ball_y - APP_RHYTHM_BALL_R;
+    state->ball_bottom = state->model.ball_y + APP_RHYTHM_BALL_R;
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         state->radius_cache[i] = state->model.radius[i];
     }
@@ -355,8 +359,7 @@ esp_gsp_err_t app_rhythm_read(app_rhythm_handle_t handle, app_rhythm_snapshot_t 
         .ball_x = handle->model.ball_x,
         .ball_y = handle->model.ball_y,
         .energy = handle->model.energy,
-        .needle_bands = handle->needle_bands,
-        .ball_bands = handle->ball_bands,
+        .bands = handle->bands,
         .last_error = handle->last_error,
     };
     return ESP_GSP_OK;

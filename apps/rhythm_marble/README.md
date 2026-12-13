@@ -37,13 +37,17 @@ and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`
 
 ## Design notes: the two traps this app is built around
 
-1. **Refresh stays at two dirty rects per frame.** Per-needle invalidation
+1. **Refresh stays at one dirty band per frame.** Per-needle invalidation
    (the ESP32-S3 version's 48 bands) overflows LVGL's `LV_INV_BUF_SIZE` (32) and
    every frame degrades to a full 480x480 repaint; with exactly 32 bands nothing
    merges and the fragmented flushes ghost the needle ring. Here the field is a
-   Canvas with a direct draw callback, so one full-width band covers the whole
-   needle fan, a second covers the ball, and the label bar is repainted only
-   when the score text changes. Do not switch to per-needle rectangles.
+   Canvas with a direct draw callback, and one full-width band carries the union
+   of the previous and current needle extents plus both ball positions. Do not
+   switch to per-needle rectangles, and do not add a second band for the ball:
+   measured on device, one band renders 21-22 fps against 19 fps for two.
+   The presenter advances 34 rows per commit (`drawbuf=34x1`,
+   `region_capacity=32640`), so a 160-row fan costs five commits of roughly
+   9-10 ms each; the cap is commit granularity, not pixel bandwidth.
 2. **Spectrum sampling sits immediately before the DMA write.** Sampling at the
    decoder/synth exit looks ahead by however much the ring holds (here up to
    ~2 s). `app_audio.c` pushes the block to the FFT queue in `feed_task`, right
