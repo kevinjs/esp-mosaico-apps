@@ -16,8 +16,6 @@
 #define FFT_QUEUE_BYTES (APP_AUDIO_FFT_SIZE * 2 * 8)
 #define FFT_PI 3.14159265358979f
 
-static const char *TAG = "app.audio.spec";
-
 static float s_re[APP_AUDIO_FFT_SIZE];
 static float s_im[APP_AUDIO_FFT_SIZE];
 static float s_window[APP_AUDIO_FFT_SIZE];
@@ -85,7 +83,11 @@ static void build_bands(const int16_t *samples)
         s_im[i] = 0.0f;
     }
     transform();
-    const float scale = 2.0f / (float)count;
+    /* Normalise to full-scale amplitude, then undo the Hann coherent gain (0.5)
+     * so the window does not hide 6 dB. Without the 1/32768 the magnitudes stay
+     * in int16 units, every band reads far above the -6 dB ceiling and the whole
+     * spectrum saturates at 1.0. */
+    const float scale = 4.0f / ((float)count * 32768.0f);
     for (int band = 0; band < APP_AUDIO_BANDS; ++band) {
         float peak = 0.0f;
         for (int bin = s_band_low[band]; bin < s_band_high[band]; ++bin) {

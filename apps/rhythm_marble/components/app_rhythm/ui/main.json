@@ -2,9 +2,7 @@
   "screen": "rhythm",
   "w": 480,
   "h": 480,
-  "screen_bg": "#060A0E",
-  "font": "fonts/DejaVuSans.ttf",
-  "default_font_size": 20,
+  "screen_bg": "#05080B",
   "swipe": false,
   "objects": [
     {
@@ -14,57 +12,10 @@
       "x": 0,
       "y": 0,
       "w": 480,
-      "h": 400,
+      "h": 480,
       "image": "field_placeholder.png",
       "codec": "rle16",
       "bind": "field"
-    },
-    {
-      "type": "container",
-      "parent": -1,
-      "x": 0,
-      "y": 400,
-      "w": 480,
-      "h": 80,
-      "bg_color": "#0A1017"
-    },
-    {
-      "type": "container",
-      "parent": 1,
-      "x": 0,
-      "y": 0,
-      "w": 480,
-      "h": 1,
-      "bg_color": "#16222C"
-    },
-    {
-      "type": "label",
-      "parent": 1,
-      "name": "score",
-      "bind": "score",
-      "x": 20,
-      "y": 12,
-      "w": 300,
-      "h": 34,
-      "text": "HITS 000",
-      "font_size": 26,
-      "font": "fonts/DejaVuSans-Bold.ttf",
-      "fg_color": "#E8F4FF",
-      "font_charset": "HITS0123456789 "
-    },
-    {
-      "type": "label",
-      "parent": 1,
-      "name": "state",
-      "bind": "state",
-      "x": 20,
-      "y": 46,
-      "w": 440,
-      "h": 24,
-      "text": "BUILT-IN SYNTH 120 BPM",
-      "font_size": 16,
-      "font_charset": "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -.",
-      "fg_color": "#5F7A8C"
     }
   ]
 }

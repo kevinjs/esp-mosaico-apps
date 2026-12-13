@@ -22,10 +22,11 @@ producer, so it needs a host drawing target before simulation is meaningful.
 
 ## What the field does
 
-A circle of 48 needles on the bowl's lower arc follows the music; the ball
-bounces inside the circle and rides the deformed floor. `HITS` counts bounces.
-Audio comes from a built-in 120 BPM synth, so the app makes sound with no assets
-and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`.
+A ring of 48 needles outside the bowl rim follows the music; the ball bounces
+inside the circle. The field fills the whole 480x480 panel: there is no label
+strip, no score and no player chrome. Audio comes from a built-in 120 BPM synth,
+so the app makes sound with no assets and no network; an A2DP sink producer can be
+added behind `app_audio_spectrum()`.
 
 | Component | Responsibility |
 | --- | --- |
@@ -35,23 +36,29 @@ and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`
 | `app_config` | Device-side shared configuration reads |
 | `main` | Device startup and composition only |
 
-## Design notes: the two traps this app is built around
+## Design notes: the traps this app is built around
 
-1. **Refresh stays at one dirty band per frame.** Per-needle invalidation
+1. **Refresh stays at two tight rectangles per frame.** Per-needle invalidation
    (the ESP32-S3 version's 48 bands) overflows LVGL's `LV_INV_BUF_SIZE` (32) and
    every frame degrades to a full 480x480 repaint; with exactly 32 bands nothing
    merges and the fragmented flushes ghost the needle ring. Here the field is a
-   Canvas with a direct draw callback, and one full-width band carries the union
-   of the previous and current needle extents plus both ball positions. Do not
-   switch to per-needle rectangles, and do not add a second band for the ball:
-   measured on device, one band renders 21-22 fps against 19 fps for two.
+   Canvas with a direct draw callback, and only the corona and the ball are
+   invalidated, each unioned with its previous position. They are merged into one
+   rectangle when they touch, because every invalidation is a TE-synced commit.
    The presenter advances 34 rows per commit (`drawbuf=34x1`,
-   `region_capacity=32640`), so a 160-row fan costs five commits of roughly
-   9-10 ms each; the cap is commit granularity, not pixel bandwidth.
+   `region_capacity=32640`), so rectangle height sets the frame rate: a 160-row
+   full-width band cost five commits and 19 fps, the current corona costs two and
+   renders 20-25 fps.
 2. **Spectrum sampling sits immediately before the DMA write.** Sampling at the
    decoder/synth exit looks ahead by however much the ring holds (here up to
    ~2 s). `app_audio.c` pushes the block to the FFT queue in `feed_task`, right
    before `esp_codec_dev_write()`.
+3. **FFT magnitudes are normalised to full scale, not left in sample units.**
+   `2/N` alone returns values in int16 units, so 20*log10 lands 40 dB above the
+   -6 dB ceiling and every band clamps to 1.0. The needles then all sit at maximum
+   and the ring looks frozen. `app_audio_fft.c` scales by `4/(N*32768)` (full
+   scale plus the Hann coherent gain); a real spectrum then reads 0.2-0.9 with
+   visible motion per beat.
 
 Audio memory follows the same rule set: the PCM ring lives in PSRAM, only the
 staging block handed to the codec is internal RAM (I2S DMA cannot read PSRAM),
@@ -87,7 +94,7 @@ Application components:
 
 There is no PC host backend in this app. `project sim` looks for one under
 `components/*/host`, so without it the CLI packs `ui/main.json` and only previews
-the scene: layout, fonts, colours and the label bar, no needles and no ball,
+the scene: layout and colours, no needles and no ball,
 because the field draws through `esp_gsp_canvas_set_draw_cb()`:
 
 ```sh

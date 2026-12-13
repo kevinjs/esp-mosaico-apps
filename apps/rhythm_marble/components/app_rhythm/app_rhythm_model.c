@@ -9,7 +9,7 @@
 #define APP_RHYTHM_RESTITUTION 0.86f
 #define APP_RHYTHM_DRAG 0.9995f
 #define APP_RHYTHM_MAX_SPEED 900.0f
-#define APP_RHYTHM_GAIN_FLOOR 0.10f
+#define APP_RHYTHM_GAMMA 1.5f
 #define APP_RHYTHM_ATTACK 0.55f
 #define APP_RHYTHM_RELEASE 0.18f
 #define APP_RHYTHM_SLOPE 0.12f
@@ -35,12 +35,11 @@ void app_rhythm_model_init(app_rhythm_model_t *model)
     }
     memset(model, 0, sizeof(*model));
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
-        model->radius[i] = APP_RHYTHM_BOWL_R;
+        model->radius[i] = APP_RHYTHM_NEEDLE_MIN_R;
     }
     model->ball_x = APP_RHYTHM_CX;
-    model->ball_y = APP_RHYTHM_CY + APP_RHYTHM_BOWL_R - APP_RHYTHM_BALL_R - 60.0f;
+    model->ball_y = APP_RHYTHM_CY + APP_RHYTHM_BOWL_R - APP_RHYTHM_BALL_R - 70.0f;
     model->ball_vx = 90.0f;
-    model->gain = APP_RHYTHM_GAIN_FLOOR;
 }
 
 float app_rhythm_model_radius_at(const app_rhythm_model_t *model, float angle_deg)
@@ -72,29 +71,21 @@ void app_rhythm_model_set_spectrum(app_rhythm_model_t *model,
         return;
     }
     const int count = spectrum->count < APP_RHYTHM_BANDS ? spectrum->count : APP_RHYTHM_BANDS;
-    float shaped[APP_RHYTHM_BANDS];
-    float peak = 0.0f;
-    for (int i = 0; i < count; ++i) {
-        float value = spectrum->active ? spectrum->bands[i] : 0.0f;
-        value = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
-        /* Perceptual gamma: linear band energy looks flat on a circular field. */
-        value = powf(value, 1.6f);
-        shaped[i] = value;
-        peak = value > peak ? value : peak;
-    }
     if (!spectrum->active && !model->primed) {
         return;
     }
     model->primed = true;
-    /* Adaptive gain keeps quiet tracks visible without letting one loud hit
-     * pin the whole bowl to its maximum radius. */
-    const float rate = peak > model->gain ? 0.25f : 0.04f;
-    model->gain += (peak - model->gain) * rate;
-    const float normalizer = model->gain > APP_RHYTHM_GAIN_FLOOR ? 1.0f / model->gain : 1.0f;
     model->energy = 0.0f;
     for (int i = 0; i < count; ++i) {
-        float target = shaped[i] * normalizer;
-        target = target > 1.0f ? 1.0f : target;
+        float value = spectrum->active ? spectrum->bands[i] : 0.0f;
+        value = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+        /* The spectrum already maps -50..-6 dB to 0..1, so the bands keep their
+         * absolute spread. Two earlier normalizers were worse: a global gain
+         * amplified every band to maximum, and a per-band auto-range collapsed to
+         * zero on a steady loop. Gamma stays because linear band energy looks
+         * flat on a circular field. */
+        const float target = powf(value, APP_RHYTHM_GAMMA);
+
         const float previous = model->amp[i];
         float next = previous + (target - previous) * (target > previous ? APP_RHYTHM_ATTACK
                                                                         : APP_RHYTHM_RELEASE);
@@ -105,7 +96,8 @@ void app_rhythm_model_set_spectrum(app_rhythm_model_t *model,
             next = previous - APP_RHYTHM_SLOPE;
         }
         model->amp[i] = next;
-        model->radius[i] = APP_RHYTHM_BOWL_R + next * APP_RHYTHM_NEEDLE_MAX;
+        model->radius[i] = APP_RHYTHM_NEEDLE_MIN_R +
+                           next * (APP_RHYTHM_NEEDLE_MAX_R - APP_RHYTHM_NEEDLE_MIN_R);
         model->energy = next > model->energy ? next : model->energy;
     }
 }
@@ -138,30 +130,27 @@ static void integrate(app_rhythm_model_t *model, float dt)
     model->ball_x += model->ball_vx * dt;
     model->ball_y += model->ball_vy * dt;
 
-    /* The bowl is a full circle: the needle fan only covers its lower arc, but
-     * a ball that climbs the side must still be contained. */
+    /* The ball rolls on the solid rim; the needle corona lives outside it, so
+     * the collision surface does not move with the music. */
     const float dx = model->ball_x - APP_RHYTHM_CX;
     const float dy = model->ball_y - APP_RHYTHM_CY;
     const float distance = sqrtf(dx * dx + dy * dy);
-    if (distance > 0.001f) {
-        const float angle = atan2f(dy, dx) * APP_RHYTHM_DEG_PER_RAD;
-        const float limit = app_rhythm_model_radius_at(model, angle) - APP_RHYTHM_BALL_R;
-        if (distance > limit) {
-            const float nx = dx / distance;
-            const float ny = dy / distance;
-            model->ball_x = APP_RHYTHM_CX + nx * limit;
-            model->ball_y = APP_RHYTHM_CY + ny * limit;
-            const float normal_speed = model->ball_vx * nx + model->ball_vy * ny;
-            if (normal_speed > 0.0f) {
-                model->ball_vx -= (1.0f + APP_RHYTHM_RESTITUTION) * normal_speed * nx;
-                model->ball_vy -= (1.0f + APP_RHYTHM_RESTITUTION) * normal_speed * ny;
-                /* Loud frames push the ball back into the bowl so the motion
-                 * follows the music instead of settling into a rest state. */
-                const float kick = APP_RHYTHM_WAVE_KICK * model->amp[APP_RHYTHM_BANDS / 2];
-                model->ball_vx -= nx * kick;
-                model->ball_vy -= ny * kick;
-                ++model->bounces;
-            }
+    const float limit = APP_RHYTHM_BOWL_R - APP_RHYTHM_BALL_R;
+    if (distance > limit && distance > 0.001f) {
+        const float nx = dx / distance;
+        const float ny = dy / distance;
+        model->ball_x = APP_RHYTHM_CX + nx * limit;
+        model->ball_y = APP_RHYTHM_CY + ny * limit;
+        const float normal_speed = model->ball_vx * nx + model->ball_vy * ny;
+        if (normal_speed > 0.0f) {
+            model->ball_vx -= (1.0f + APP_RHYTHM_RESTITUTION) * normal_speed * nx;
+            model->ball_vy -= (1.0f + APP_RHYTHM_RESTITUTION) * normal_speed * ny;
+            /* Loud frames push the ball back into the bowl so the motion
+             * follows the music instead of settling into a rest state. */
+            const float kick = APP_RHYTHM_WAVE_KICK * model->amp[APP_RHYTHM_BANDS / 2];
+            model->ball_vx -= nx * kick;
+            model->ball_vy -= ny * kick;
+            ++model->bounces;
         }
     }
 

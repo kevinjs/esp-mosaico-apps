@@ -12,21 +12,24 @@ extern "C" {
  * audio producer and the renderer can change rate independently. */
 #define APP_RHYTHM_BANDS 48
 
-/** Canvas placeholder in device pixels; the scene authors the same size. */
+/** Canvas placeholder in device pixels; the scene authors the same size. The
+ * field covers the whole panel: there is no label strip. */
 #define APP_RHYTHM_FIELD_W 480
-#define APP_RHYTHM_FIELD_H 400
+#define APP_RHYTHM_FIELD_H 480
 
-/** Bowl geometry in canvas coordinates (y grows downward). The needle fan is
- * drawn on the lower arc; the ball bounces inside the whole circle. The circle
- * must fit the field: CY - BOWL_R = 14 above, and CY + BOWL_R + NEEDLE_MAX = 392
- * below, so the longest needle still lands inside the 400 px canvas. */
+/** Bowl geometry in canvas coordinates (y grows downward). The ball rolls inside
+ * the solid circle; the needle corona sits outside the rim so the two never
+ * overlap. CY - BOWL_R = 35 above and CY + NEEDLE_MAX_R = 472 below, both inside
+ * the 480 px canvas. The fan spans 60 degrees. */
 #define APP_RHYTHM_CX 240.0f
-#define APP_RHYTHM_CY 184.0f
-#define APP_RHYTHM_BOWL_R 170.0f
-#define APP_RHYTHM_BALL_R 14.0f
-#define APP_RHYTHM_NEEDLE_MAX 38.0f
-#define APP_RHYTHM_ANGLE_MIN 28.0f
-#define APP_RHYTHM_ANGLE_MAX 152.0f
+#define APP_RHYTHM_CY 240.0f
+#define APP_RHYTHM_BOWL_R 205.0f
+#define APP_RHYTHM_BALL_R 16.0f
+#define APP_RHYTHM_NEEDLE_BASE_R 207.0f
+#define APP_RHYTHM_NEEDLE_MIN_R 213.0f
+#define APP_RHYTHM_NEEDLE_MAX_R 232.0f
+#define APP_RHYTHM_ANGLE_MIN 60.0f
+#define APP_RHYTHM_ANGLE_MAX 120.0f
 
 /** Immutable input for one model step: normalized 0..1 band energies. */
 typedef struct {
@@ -39,15 +42,14 @@ typedef struct {
 /** Model state. Callers own storage; no allocation, no locks, no globals. */
 typedef struct {
     float amp[APP_RHYTHM_BANDS];    /*!< Smoothed band amplitude, 0..1 */
-    float radius[APP_RHYTHM_BANDS]; /*!< Bowl radius at each needle */
+    float radius[APP_RHYTHM_BANDS]; /*!< Needle tip radius at each band */
     float ball_x;
     float ball_y;
     float ball_vx;
     float ball_vy;
     uint32_t bounces;
-    float gain;      /*!< Adaptive normalizer tracking the loudest band */
-    float energy;    /*!< Peak amplitude of the last step, 0..1 */
-    bool primed;     /*!< False until the first spectrum arrives */
+    float energy; /*!< Peak amplitude of the last step, 0..1 */
+    bool primed;  /*!< False until the first spectrum arrives */
 } app_rhythm_model_t;
 
 /** Resets the bowl to rest with the ball dropped above its lowest point. */

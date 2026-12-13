@@ -1,8 +1,9 @@
 # app_rhythm
 
-Draws the ball field: a 48-needle fan on the bowl's lower arc plus a ball that
-bounces inside the circle and rides the deformed floor. The model is pure C with
-no allocation, no locks and no globals; the drawing half is a GSP Canvas producer.
+Draws the ball field: a 48-needle corona outside the bowl rim plus a ball that
+bounces inside the circle. The field covers the whole 480x480 panel; there is no
+label strip. The model is pure C with no allocation, no locks and no globals; the
+drawing half is a GSP Canvas producer.
 
 Public API: `app_rhythm_create()`, `app_rhythm_read()`, `app_rhythm_destroy()`.
 The spectrum arrives as an `app_rhythm_spectrum_fn` callback, so this component
@@ -11,9 +12,11 @@ never links the audio producer.
 ## Scene contract
 
 `ui/main.json` authors one image object named `field`, bound as `field`, at
-`0,0 480x400`. GSP requires the authored target of a Canvas draw callback to be an
-unscaled, profile-native opaque image; the scene must keep that size, because
-`APP_RHYTHM_FIELD_W/H` and the dirty rectangles are canvas-local pixels.
+`0,0 480x480`. GSP requires the authored target of a Canvas draw callback to be an
+unscaled, profile-native opaque image, so the placeholder is an opaque PNG packed
+as `rle16`; an SVG is compiled with an alpha channel and the device rejects it with
+"placeholder is incompatible". `APP_RHYTHM_FIELD_W/H` must match the authored size
+because every dirty rectangle is canvas-local.
 
 `app_rhythm.c` includes the generated bundle header with
 `GSP_BUNDLE_ENABLE_RAW_IDS` defined, which is what exposes the scene-local
@@ -22,8 +25,8 @@ unscaled, profile-native opaque image; the scene must keep that size, because
 ## Threading and ownership
 
 - `app_rhythm_create()` must run on the application task after GSP started.
-- The 20 ms tick is a GSP timer, so it runs in render-task context; object text
-  updates and Canvas invalidation from there are legal.
+- The 20 ms tick is a GSP timer, so it runs in render-task context; Canvas
+  invalidation from there is legal.
 - The draw callback runs in render-task context and must not block or call a
   GSP API that changes state. It reads only the model snapshot.
 - `app_rhythm_read()` may be called from any task for diagnostics. Values are
@@ -33,33 +36,39 @@ unscaled, profile-native opaque image; the scene must keep that size, because
   freeing the callback context. GSP keeps the context pointer until then, so
   freeing earlier would leave the renderer with a dangling pointer.
 
-## One dirty band per frame
+## Dirty rectangles
 
 Per-needle invalidation overflows LVGL's `LV_INV_BUF_SIZE` (32) and degrades every
 frame to a full repaint; with exactly 32 entries nothing merges and the fragmented
-flushes ghost the ring. This component therefore issues exactly one full-width band
-per tick: the union of the previous and current needle extents (tip and base) plus
-both ball positions, so a moved ball or a shrinking needle never leaves a ghost.
+flushes ghost the ring. This component issues two tight rectangles instead: the
+needle corona and the ball, each unioned with its own previous position so a
+retracting needle or a moved ball repaints what it vacated. They are merged into
+one when they touch, because every invalidation costs a TE-synced commit.
 
-Two bands were tried and measured on device: 19 fps for two, 21-22 fps for one.
-The presenter commits 34 rows at a time (`drawbuf=34x1`, `region_capacity=32640`
-bytes) at roughly 9-10 ms per commit, so the 160-row fan costs five commits and the
-ceiling is commit granularity, not pixel bandwidth. Splitting the fan into angular
-slices makes it worse: every slice that contains the 90-degree needle still spans
-the full height, so the partition count grows.
+Measured on device: the presenter commits 34 rows at a time (`drawbuf=34x1`,
+`region_capacity=32640` bytes) at roughly 9-10 ms per commit, so rectangle height,
+not pixel count, sets the frame rate. The current geometry renders 20-25 fps.
+A 160-row full-width band cost five commits and dropped to 19 fps; keeping the fan
+short is what keeps the rate usable.
 
-Keep the band count at one and keep the fan's vertical extent in mind when changing
-the bowl geometry: each 34 rows adds about 10 ms per frame.
+## Drawing
+
+Everything is anti-aliased by analytic coverage: `draw_capsule()` blends each pixel
+by its distance to the segment, `draw_ball()` anti-aliases both the rim and the
+body edge, and `fill_field()` only pays a square root in the one-pixel band around
+the rim. Hard `put_pixel` writes made every diagonal needle a visible staircase.
 
 ## Model notes
 
-Band energies are gamma-shaped (`powf(1.6)`), normalized by an adaptive gain and
-smoothed with attack 0.55 / release 0.18 plus a 0.12 slope limit per frame.
-Radius, needle length and colour all derive from the smoothed amplitude, so a band
-that shrinks repaints fully inside the band instead of leaving a ghost.
+The spectrum already maps -50..-6 dB to 0..1 in `app_audio_fft`, so the model only
+applies gamma (`powf(1.5)`) and smoothing: attack 0.55, release 0.18 and a 0.12
+slope limit per frame. Two normalizers were tried and removed: a global gain
+amplified every band to its maximum, and a per-band auto-range collapsed to zero on
+a steady loop.
 
-The ball integrates gravity 900 px/s² with restitution 0.86 and sub-steps whenever
-it would travel more than 0.8 ball radii in one tick, so a loud frame cannot tunnel
-it through the bowl. Loud frames also push the ball back towards the centre
-(`APP_RHYTHM_WAVE_KICK`), which keeps the motion tied to the music instead of
-settling against the wall.
+The ball rolls on the solid rim; the corona lives outside it, so the collision
+surface does not move with the music. Gravity is 900 px/s² with restitution 0.86,
+and the ball sub-steps whenever it would travel more than 0.8 ball radii in one
+tick, so a loud frame cannot tunnel it through the bowl. Loud frames push the ball
+back towards the centre (`APP_RHYTHM_WAVE_KICK`) to keep the motion tied to the
+music.

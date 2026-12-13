@@ -18,24 +18,26 @@ static const char *TAG = "app.rhythm";
 #define APP_RHYTHM_TICK_MS 20
 #define APP_RHYTHM_TICK_S (APP_RHYTHM_TICK_MS / 1000.0f)
 #define APP_RHYTHM_DEG_PER_RAD 0.0174532925f
-#define APP_RHYTHM_NEEDLE_BASE (APP_RHYTHM_BOWL_R - 34.0f)
-#define APP_RHYTHM_SCORE_STEP 5
+/* Capsule half-width for a needle and for a wave segment, plus the margin the
+ * dirty rectangle adds so coverage tails are never clipped. */
+#define APP_RHYTHM_NEEDLE_HALF_W 1.6f
+#define APP_RHYTHM_WAVE_HALF_W 1.5f
+#define APP_RHYTHM_RECT_MARGIN 4.0f
+#define APP_RHYTHM_BALL_RIM_W 3.5f
 
-/* Two full-width bands per frame keep the Canvas at two dirty rects no matter
- * how many needles move; per-needle rectangles overflow LVGL's invalidation
- * table and turn every frame into a full repaint. */
+/* The field is a Canvas: the renderer hands back only the dirty rows, so the
+ * whole bowl is redrawn per region instead of being tracked as objects. */
 struct app_rhythm {
     esp_gsp_handle_t ui;
     app_rhythm_spectrum_fn spectrum;
     void *spectrum_ctx;
     app_rhythm_model_t model;
     void *timer;
-    float needle_top;
-    float needle_bottom;
-    float ball_top;
-    float ball_bottom;
+    gsp_rect_t needle_rect;
+    gsp_rect_t ball_rect;
+    bool needle_rect_valid;
+    bool ball_rect_valid;
     float radius_cache[APP_RHYTHM_BANDS];
-    uint32_t shown_score;
     uint32_t bands;
     esp_gsp_err_t last_error;
 };
@@ -55,6 +57,137 @@ static inline uint16_t rgb(uint8_t r, uint8_t g, uint8_t b)
                       ((uint16_t)b >> 3));
 }
 
+/* Blends fg over dst in RGB565 with a 0..256 coverage. Doing the mix per channel
+ * is what removes the staircase; a hard put_pixel made every diagonal needle a
+ * visible row of steps. */
+static inline uint16_t blend565(uint16_t dst, uint16_t fg, uint32_t alpha)
+{
+    if (alpha == 0) {
+        return dst;
+    }
+    if (alpha >= 256u) {
+        return fg;
+    }
+    const uint32_t inv = 256u - alpha;
+    const uint32_t dr = (dst >> 11) & 0x1Fu;
+    const uint32_t dg = (dst >> 5) & 0x3Fu;
+    const uint32_t db = dst & 0x1Fu;
+    const uint32_t fr = (fg >> 11) & 0x1Fu;
+    const uint32_t fg_g = (fg >> 5) & 0x3Fu;
+    const uint32_t fb = fg & 0x1Fu;
+    const uint32_t r = (dr * inv + fr * alpha) >> 8;
+    const uint32_t g = (dg * inv + fg_g * alpha) >> 8;
+    const uint32_t b = (db * inv + fb * alpha) >> 8;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+static inline int clip_left(const canvas_clip_t *clip)
+{
+    return clip->origin_x;
+}
+
+static inline int clip_top(const canvas_clip_t *clip)
+{
+    return clip->origin_y;
+}
+
+static inline int clip_right(const canvas_clip_t *clip)
+{
+    return clip->origin_x + clip->width;
+}
+
+static inline int clip_bottom(const canvas_clip_t *clip)
+{
+    return clip->origin_y + clip->height;
+}
+
+static inline void blend_pixel(canvas_clip_t *clip, int x, int y, uint16_t color,
+                               uint32_t alpha)
+{
+    if (x < clip_left(clip) || y < clip_top(clip) || x >= clip_right(clip) ||
+        y >= clip_bottom(clip)) {
+        return;
+    }
+    uint16_t *pixel = (uint16_t *)(clip->pixels +
+                                   (size_t)(y - clip->origin_y) * clip->stride +
+                                   (size_t)(x - clip->origin_x) * sizeof(uint16_t));
+    *pixel = blend565(*pixel, color, alpha);
+}
+
+/* Flat background plus the bowl disc. Only the ~1 px band on the rim takes the
+ * square root, so anti-aliasing the circle costs almost nothing. */
+static void fill_field(canvas_clip_t *clip)
+{
+    const uint16_t outside = rgb(5, 8, 11);
+    const uint16_t inside = rgb(12, 20, 27);
+    const float inner = APP_RHYTHM_BOWL_R - 0.5f;
+    const float outer = APP_RHYTHM_BOWL_R + 0.5f;
+    const int32_t inner_sq = (int32_t)(inner * inner);
+    const int32_t outer_sq = (int32_t)(outer * outer);
+    for (uint16_t row = 0; row < clip->height; ++row) {
+        uint16_t *line = (uint16_t *)(clip->pixels + (size_t)row * clip->stride);
+        const int32_t dy = (int32_t)(clip->origin_y + row) - (int32_t)APP_RHYTHM_CY;
+        for (uint16_t column = 0; column < clip->width; ++column) {
+            const int32_t dx = (int32_t)(clip->origin_x + column) - (int32_t)APP_RHYTHM_CX;
+            const int32_t distance_sq = dx * dx + dy * dy;
+            if (distance_sq <= inner_sq) {
+                line[column] = inside;
+            } else if (distance_sq >= outer_sq) {
+                line[column] = outside;
+            } else {
+                const float distance = sqrtf((float)distance_sq);
+                const float coverage = outer - distance;
+                line[column] = blend565(outside, inside, (uint32_t)(coverage * 256.0f));
+            }
+        }
+    }
+}
+
+/* Anti-aliased capsule from a to b. Coverage is the analytic distance to the
+ * segment, so short needles and the wave polyline stay smooth at any angle. */
+static void draw_capsule(canvas_clip_t *clip, float ax, float ay, float bx, float by,
+                         float half_width, uint16_t color)
+{
+    int min_x = (int)floorf(fminf(ax, bx) - half_width - 1.0f);
+    int max_x = (int)ceilf(fmaxf(ax, bx) + half_width + 1.0f);
+    int min_y = (int)floorf(fminf(ay, by) - half_width - 1.0f);
+    int max_y = (int)ceilf(fmaxf(ay, by) + half_width + 1.0f);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    const float vx = bx - ax;
+    const float vy = by - ay;
+    const float length_sq = vx * vx + vy * vy;
+    for (int y = min_y; y <= max_y; ++y) {
+        for (int x = min_x; x <= max_x; ++x) {
+            const float px = (float)x + 0.5f - ax;
+            const float py = (float)y + 0.5f - ay;
+            float t = 0.0f;
+            if (length_sq > 0.0001f) {
+                t = (px * vx + py * vy) / length_sq;
+                t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+            }
+            const float dx = px - t * vx;
+            const float dy = py - t * vy;
+            const float coverage = half_width + 0.5f - sqrtf(dx * dx + dy * dy);
+            if (coverage <= 0.0f) {
+                continue;
+            }
+            const uint32_t alpha = coverage >= 1.0f ? 256u : (uint32_t)(coverage * 256.0f);
+            blend_pixel(clip, x, y, color, alpha);
+        }
+    }
+}
+
 static uint16_t needle_color(float amplitude)
 {
     float t = amplitude < 0.0f ? 0.0f : (amplitude > 1.0f ? 1.0f : amplitude);
@@ -62,66 +195,6 @@ static uint16_t needle_color(float amplitude)
     const float g = 111.0f + (76.0f - 111.0f) * t;
     const float b = 139.0f + (1.0f - 139.0f) * t;
     return rgb((uint8_t)r, (uint8_t)g, (uint8_t)b);
-}
-
-static void put_pixel(canvas_clip_t *clip, int x, int y, uint16_t color)
-{
-    if (x < clip->origin_x || y < clip->origin_y ||
-        x >= clip->origin_x + clip->width || y >= clip->origin_y + clip->height) {
-        return;
-    }
-    int32_t column = x - clip->origin_x;
-    int32_t row = y - clip->origin_y;
-    *(uint16_t *)(clip->pixels + (size_t)row * clip->stride + (size_t)column * sizeof(uint16_t)) =
-        color;
-}
-
-static void draw_line(canvas_clip_t *clip, float fx0, float fy0, float fx1, float fy1,
-                      int thickness, uint16_t color)
-{
-    int x0 = (int)lroundf(fx0);
-    int y0 = (int)lroundf(fy0);
-    int x1 = (int)lroundf(fx1);
-    int y1 = (int)lroundf(fy1);
-    int dx = abs(x1 - x0);
-    int dy = -abs(y1 - y0);
-    const int sx = x0 < x1 ? 1 : -1;
-    const int sy = y0 < y1 ? 1 : -1;
-    int error = dx + dy;
-    for (;;) {
-        for (int oy = 0; oy < thickness; ++oy) {
-            for (int ox = 0; ox < thickness; ++ox) {
-                put_pixel(clip, x0 + ox, y0 + oy, color);
-            }
-        }
-        if (x0 == x1 && y0 == y1) {
-            break;
-        }
-        const int step = 2 * error;
-        if (step >= dy) {
-            error += dy;
-            x0 += sx;
-        }
-        if (step <= dx) {
-            error += dx;
-            y0 += sy;
-        }
-    }
-}
-
-static void fill_region(canvas_clip_t *clip)
-{
-    const uint16_t outside = rgb(6, 10, 14);
-    const uint16_t inside = rgb(12, 20, 27);
-    const int32_t radius_sq = (int32_t)(APP_RHYTHM_BOWL_R * APP_RHYTHM_BOWL_R);
-    for (uint16_t row = 0; row < clip->height; ++row) {
-        uint16_t *line = (uint16_t *)(clip->pixels + (size_t)row * clip->stride);
-        const int32_t dy = (int32_t)(clip->origin_y + row) - (int32_t)APP_RHYTHM_CY;
-        for (uint16_t column = 0; column < clip->width; ++column) {
-            const int32_t dx = (int32_t)(clip->origin_x + column) - (int32_t)APP_RHYTHM_CX;
-            line[column] = dx * dx + dy * dy <= radius_sq ? inside : outside;
-        }
-    }
 }
 
 static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
@@ -133,39 +206,48 @@ static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
         const float angle = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
         const float dir_x = cosf(angle);
         const float dir_y = sinf(angle);
+        const float base_x = APP_RHYTHM_CX + dir_x * APP_RHYTHM_NEEDLE_BASE_R;
+        const float base_y = APP_RHYTHM_CY + dir_y * APP_RHYTHM_NEEDLE_BASE_R;
         const float tip_x = APP_RHYTHM_CX + dir_x * model->radius[i];
         const float tip_y = APP_RHYTHM_CY + dir_y * model->radius[i];
-        /* Needles commit length and colour together: a pixel left unpainted by
-         * a shrinking needle stays on screen as a ghost of the previous frame. */
-        draw_line(clip,
-                  APP_RHYTHM_CX + dir_x * APP_RHYTHM_NEEDLE_BASE,
-                  APP_RHYTHM_CY + dir_y * APP_RHYTHM_NEEDLE_BASE,
-                  tip_x, tip_y, 2, needle_color(model->amp[i]));
+        draw_capsule(clip, base_x, base_y, tip_x, tip_y, APP_RHYTHM_NEEDLE_HALF_W,
+                     needle_color(model->amp[i]));
         if (i > 0) {
-            draw_line(clip, previous_x, previous_y, tip_x, tip_y, 3, wave_color);
+            draw_capsule(clip, previous_x, previous_y, tip_x, tip_y,
+                         APP_RHYTHM_WAVE_HALF_W, wave_color);
         }
         previous_x = tip_x;
         previous_y = tip_y;
     }
 }
 
+/* Two-tone disc with both edges anti-aliased: the outer rim fades into the
+ * background and the body fades into the rim. */
 static void draw_ball(canvas_clip_t *clip, float ball_x, float ball_y)
 {
     const uint16_t body = rgb(242, 246, 250);
     const uint16_t rim = rgb(255, 76, 1);
-    const int32_t outer_sq = (int32_t)(APP_RHYTHM_BALL_R * APP_RHYTHM_BALL_R);
-    const int32_t inner_sq = (int32_t)((APP_RHYTHM_BALL_R - 3.0f) * (APP_RHYTHM_BALL_R - 3.0f));
-    const int low_x = (int)lroundf(ball_x) - (int)APP_RHYTHM_BALL_R;
-    const int low_y = (int)lroundf(ball_y) - (int)APP_RHYTHM_BALL_R;
-    for (int y = low_y; y <= low_y + (int)(APP_RHYTHM_BALL_R * 2.0f); ++y) {
-        const int32_t dy = y - (int)lroundf(ball_y);
-        for (int x = low_x; x <= low_x + (int)(APP_RHYTHM_BALL_R * 2.0f); ++x) {
-            const int32_t dx = x - (int)lroundf(ball_x);
-            const int32_t distance = dx * dx + dy * dy;
-            if (distance > outer_sq) {
+    const float body_r = APP_RHYTHM_BALL_R - APP_RHYTHM_BALL_RIM_W;
+    const int min_x = (int)floorf(ball_x - APP_RHYTHM_BALL_R - 1.0f);
+    const int max_x = (int)ceilf(ball_x + APP_RHYTHM_BALL_R + 1.0f);
+    const int min_y = (int)floorf(ball_y - APP_RHYTHM_BALL_R - 1.0f);
+    const int max_y = (int)ceilf(ball_y + APP_RHYTHM_BALL_R + 1.0f);
+    for (int y = min_y; y <= max_y; ++y) {
+        for (int x = min_x; x <= max_x; ++x) {
+            const float dx = (float)x + 0.5f - ball_x;
+            const float dy = (float)y + 0.5f - ball_y;
+            const float distance = sqrtf(dx * dx + dy * dy);
+            const float outer = APP_RHYTHM_BALL_R + 0.5f - distance;
+            if (outer <= 0.0f) {
                 continue;
             }
-            put_pixel(clip, x, y, distance <= inner_sq ? body : rim);
+            const float inner = body_r + 0.5f - distance;
+            const uint32_t inner_alpha =
+                inner <= 0.0f ? 0u : (inner >= 1.0f ? 256u : (uint32_t)(inner * 256.0f));
+            const uint16_t color = blend565(rim, body, inner_alpha);
+            const uint32_t outer_alpha =
+                outer >= 1.0f ? 256u : (uint32_t)(outer * 256.0f);
+            blend_pixel(clip, x, y, color, outer_alpha);
         }
     }
 }
@@ -193,71 +275,99 @@ static void canvas_draw(const esp_gsp_canvas_surface_t *surface, void *user_ctx)
         .width = surface->width,
         .height = surface->height,
     };
-    fill_region(&clip);
+    fill_field(&clip);
     draw_bowl(&clip, &state->model);
     draw_ball(&clip, state->model.ball_x, state->model.ball_y);
 }
 
-static void needle_range(const app_rhythm_model_t *model, float *out_top, float *out_bottom)
+/* Canvas-local rectangle from float edges, clamped to the field and guaranteed
+ * to keep a non-empty interior because the renderer rejects empty dirty rects. */
+static gsp_rect_t bounds_rect(float x1, float y1, float x2, float y2)
 {
-    float top = 1e9f;
-    float bottom = -1e9f;
+    int32_t left = (int32_t)floorf(x1);
+    int32_t top = (int32_t)floorf(y1);
+    int32_t right = (int32_t)ceilf(x2);
+    int32_t bottom = (int32_t)ceilf(y2);
+    left = left < 0 ? 0 : left;
+    top = top < 0 ? 0 : top;
+    right = right > APP_RHYTHM_FIELD_W ? APP_RHYTHM_FIELD_W : right;
+    bottom = bottom > APP_RHYTHM_FIELD_H ? APP_RHYTHM_FIELD_H : bottom;
+    if (right <= left) {
+        right = left + 1 < APP_RHYTHM_FIELD_W ? left + 1 : APP_RHYTHM_FIELD_W;
+    }
+    if (bottom <= top) {
+        bottom = top + 1 < APP_RHYTHM_FIELD_H ? top + 1 : APP_RHYTHM_FIELD_H;
+    }
+    return (gsp_rect_t) {
+        .x1 = (int16_t)left,
+        .y1 = (int16_t)top,
+        .x2 = (int16_t)right,
+        .y2 = (int16_t)bottom,
+    };
+}
+
+static gsp_rect_t rect_union(gsp_rect_t a, gsp_rect_t b)
+{
+    return (gsp_rect_t) {
+        .x1 = a.x1 < b.x1 ? a.x1 : b.x1,
+        .y1 = a.y1 < b.y1 ? a.y1 : b.y1,
+        .x2 = a.x2 > b.x2 ? a.x2 : b.x2,
+        .y2 = a.y2 > b.y2 ? a.y2 : b.y2,
+    };
+}
+
+static bool rects_touch(gsp_rect_t a, gsp_rect_t b)
+{
+    return a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2;
+}
+
+/* Tight bounds of the needle corona, so the dirty rect covers the fan instead of
+ * a full-width band. The 60 degree fan is 232 px wide and 53 px tall. */
+static gsp_rect_t needle_bounds(const app_rhythm_model_t *model)
+{
+    float x1 = 1e9f;
+    float y1 = 1e9f;
+    float x2 = -1e9f;
+    float y2 = -1e9f;
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         const float angle = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
+        const float dir_x = cosf(angle);
         const float dir_y = sinf(angle);
-        const float base_y = APP_RHYTHM_CY + dir_y * APP_RHYTHM_NEEDLE_BASE;
-        const float tip_y = APP_RHYTHM_CY + dir_y * model->radius[i];
-        top = fminf(top, fminf(base_y, tip_y));
-        bottom = fmaxf(bottom, fmaxf(base_y, tip_y));
+        const float radius[2] = {APP_RHYTHM_NEEDLE_BASE_R, model->radius[i]};
+        for (int k = 0; k < 2; ++k) {
+            const float px = APP_RHYTHM_CX + dir_x * radius[k];
+            const float py = APP_RHYTHM_CY + dir_y * radius[k];
+            x1 = fminf(x1, px);
+            x2 = fmaxf(x2, px);
+            y1 = fminf(y1, py);
+            y2 = fmaxf(y2, py);
+        }
     }
-    *out_top = top;
-    *out_bottom = bottom;
+    return bounds_rect(x1 - APP_RHYTHM_RECT_MARGIN, y1 - APP_RHYTHM_RECT_MARGIN,
+                       x2 + APP_RHYTHM_RECT_MARGIN, y2 + APP_RHYTHM_RECT_MARGIN);
 }
 
-static gsp_rect_t band_rect(float top, float bottom)
+static gsp_rect_t ball_bounds(float ball_x, float ball_y)
 {
-    float low = top - 2.0f;
-    float high = bottom + 2.0f;
-    low = low < 0.0f ? 0.0f : low;
-    high = high > (float)APP_RHYTHM_FIELD_H ? (float)APP_RHYTHM_FIELD_H : high;
-    gsp_rect_t rect = {
-        .x1 = 0,
-        .y1 = (int16_t)low,
-        .x2 = APP_RHYTHM_FIELD_W,
-        .y2 = (int16_t)high,
-    };
-    return rect;
+    const float margin = APP_RHYTHM_BALL_R + 1.0f;
+    return bounds_rect(ball_x - margin, ball_y - margin, ball_x + margin, ball_y + margin);
 }
 
-static void invalidate_band(struct app_rhythm *state, gsp_rect_t rect)
+static void invalidate(struct app_rhythm *state, gsp_rect_t rect)
 {
     const esp_gsp_err_t err =
         esp_gsp_canvas_invalidate_dirty(state->ui, GSP_RHYTHM_BIND_FIELD, rect);
     if (err != ESP_GSP_OK) {
         state->last_error = err;
     }
-}
-
-static void update_score(struct app_rhythm *state)
-{
-    const uint32_t shown = state->model.bounces / APP_RHYTHM_SCORE_STEP;
-    if (shown == state->shown_score) {
-        return;
-    }
-    char text[16];
-    snprintf(text, sizeof(text), "HITS %03u", (unsigned)state->model.bounces);
-    const esp_gsp_err_t err = gsp_rhythm_score_set_text(state->ui, text);
-    if (err == ESP_GSP_OK) {
-        state->shown_score = shown;
-    } else {
-        state->last_error = err;
-    }
+    ++state->bands;
 }
 
 static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
 {
     struct app_rhythm *state = ctx;
-    float bands[APP_RHYTHM_BANDS];
+    /* The producer may return false without filling the buffer, so zero it. */
+    float bands[APP_RHYTHM_BANDS] = {0};
     const bool active = state->spectrum ? state->spectrum(bands, APP_RHYTHM_BANDS,
                                                           state->spectrum_ctx)
                                         : false;
@@ -271,39 +381,37 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
 
     bool needles_moved = false;
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
-        if (fabsf(state->model.radius[i] - state->radius_cache[i]) >= 0.5f) {
+        if (fabsf(state->model.radius[i] - state->radius_cache[i]) >= 0.25f) {
             needles_moved = true;
         }
         state->radius_cache[i] = state->model.radius[i];
     }
 
-    /* One band per tick. A second invalidation costs another TE-synced commit
-     * cycle, which caps the render rate long before the pixel count does; the
-     * panel only advances 34 rows per partition. The band is the union of the
-     * previous and current needle extents plus both ball positions, so a moved
-     * ball or a shrinking needle never leaves a ghost behind. */
-    float top = state->needle_top;
-    float bottom = state->needle_bottom;
+    gsp_rect_t needle = state->needle_rect;
     if (needles_moved) {
-        float needle_top = 0.0f;
-        float needle_bottom = 0.0f;
-        needle_range(&state->model, &needle_top, &needle_bottom);
-        top = fminf(top, needle_top);
-        bottom = fmaxf(bottom, needle_bottom);
-        state->needle_top = needle_top;
-        state->needle_bottom = needle_bottom;
+        const gsp_rect_t current = needle_bounds(&state->model);
+        /* Union with the previous frame so a retracting needle repaints the rows
+         * it vacated. */
+        needle = state->needle_rect_valid ? rect_union(state->needle_rect, current) : current;
+        state->needle_rect = current;
+        state->needle_rect_valid = true;
     }
+    const gsp_rect_t ball = ball_bounds(state->model.ball_x, state->model.ball_y);
+    const gsp_rect_t ball_union =
+        state->ball_rect_valid ? rect_union(state->ball_rect, ball) : ball;
+    state->ball_rect = ball;
+    state->ball_rect_valid = true;
 
-    const float ball_top = state->model.ball_y - APP_RHYTHM_BALL_R;
-    const float ball_bottom = state->model.ball_y + APP_RHYTHM_BALL_R;
-    top = fminf(top, fminf(ball_top, state->ball_top));
-    bottom = fmaxf(bottom, fmaxf(ball_bottom, state->ball_bottom));
-    state->ball_top = ball_top;
-    state->ball_bottom = ball_bottom;
-    invalidate_band(state, band_rect(top, bottom));
-    ++state->bands;
-
-    update_score(state);
+    /* Each invalidation costs a TE-synced commit, so overlapping regions become
+     * one; otherwise the corona and the ball travel independently. */
+    if (needles_moved && rects_touch(needle, ball_union)) {
+        invalidate(state, rect_union(needle, ball_union));
+    } else {
+        if (needles_moved) {
+            invalidate(state, needle);
+        }
+        invalidate(state, ball_union);
+    }
 }
 
 esp_gsp_err_t app_rhythm_create(esp_gsp_handle_t ui, app_rhythm_spectrum_fn spectrum,
@@ -321,18 +429,10 @@ esp_gsp_err_t app_rhythm_create(esp_gsp_handle_t ui, app_rhythm_spectrum_fn spec
     state->spectrum = spectrum;
     state->spectrum_ctx = spectrum_ctx;
     app_rhythm_model_init(&state->model);
-    /* Seed the band from the resting fan and ball so the first tick unions with
-     * real extents instead of a sentinel covering the whole canvas. */
-    needle_range(&state->model, &state->needle_top, &state->needle_bottom);
-    state->ball_top = state->model.ball_y - APP_RHYTHM_BALL_R;
-    state->ball_bottom = state->model.ball_y + APP_RHYTHM_BALL_R;
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         state->radius_cache[i] = state->model.radius[i];
     }
     esp_gsp_err_t err = esp_gsp_canvas_set_draw_cb(ui, GSP_RHYTHM_BIND_FIELD, canvas_draw, state);
-    if (err == ESP_GSP_OK) {
-        err = gsp_rhythm_score_set_text(ui, "HITS 000");
-    }
     if (err == ESP_GSP_OK) {
         state->timer = esp_gsp_timer_create(ui, APP_RHYTHM_TICK_MS, rhythm_tick, state);
         if (!state->timer) {
