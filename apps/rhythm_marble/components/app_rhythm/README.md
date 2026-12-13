@@ -113,16 +113,27 @@ circles; at 1x the defect is not visible, only the 8x zoom shows the scallop.
 The rim is two things on one circle, and only one of them is bright. The full circle
 is a dim track showing where the reflection arc can travel; the fan's own span is
 drawn by `draw_rim_arc()` as the live surface: a 5.6 px core, a halo that falls off
-over the next 4 px, and a 7 degree ramp at each end so the highlight does not end as
-a chopped stroke. The rail the comb stands on stays at background weight, because a
-lit rail buries the quiet needles and, worse, makes every stretch of the ring look
-live: the only thing this field's colour has to say is which arc catches.
+over the next 4 px, and a straight radial cut at each end, anti-aliased over one
+pixel, that lands on the end needle's own axis. The rail the comb stands on stays at
+background weight, because a lit rail buries the quiet needles and, worse, makes every
+stretch of the ring look live: the only thing this field's colour has to say is which
+arc catches.
+
+The ends were wrong twice before they were right, and both faults are worth keeping.
+A 7 degree fade was meant to avoid a chopped look, but the tail's small alphas step
+through only a few RGB565 levels, so the dim rings under it looked chewed: the cut is
+hard on purpose. And the wedge's bounding box was sampled on the outer edge only,
+which is not a bounding box at all near the ends: the inner half of the stroke sat
+outside it and was clipped along a horizontal line, ragged for about eight degrees at
+each end of the arc and smooth beyond. Sampling both edges fixed it; measured on the
+device, the rail's radius over 122-140 degrees now varies by 0.043 px (0.049 at the
+far side of the ring, i.e. raster phase only).
 
 The arc is also the one place where drawing cost was measurable. It scans per row
-over the annulus's two x intervals, folds the halo into the same pass, and ramps the
+over the annulus's two x intervals, folds the halo into the same pass, and cuts the
 ends with a cross product instead of an angle: the first version walked the wedge's
 bounding box with an `atan2` per pixel and cost 12 ms a frame for the angles alone,
-taking the field from 42 fps to 25. The current pass fits in the frame budget (42.0
+taking the field from 42 fps to 25. The current pass fits in the frame budget (41.2
 to 42.2 fps measured).
 
 An earlier version built the rim from 47 capsules spanning the fan only and connected

@@ -265,13 +265,17 @@ static void draw_ring(canvas_clip_t *clip, float radius, float half_width, uint1
  * Core and halo are one pass, because a second scan over the same annulus costs more
  * than the blend it adds.
  *
+ * Both ends are a straight radial cut, anti-aliased over one pixel by the cross
+ * product against the end directions. A 7 degree fade was tried first and read as a
+ * ragged end rather than a clean one: the tail's small alphas step through only a few
+ * RGB565 levels, so the ring under them looked chewed. The cut is perpendicular to
+ * the arc, i.e. radial, so it lines up with the last needle's axis.
+ *
  * Two things keep this cheap enough for a 42 fps frame. The per-row scan visits only
  * the annulus's x intervals; walking the wedge's bounding box instead visits about
- * ten times the pixels for the same result, and on the device that was 4 fps. The
- * ends are ramped with a cross product against the two end directions rather than an
- * atan2 per pixel: the cross product over the radius is the sine of the angle past
- * the end, so it ramps the same way, and an atan2 in that loop cost 12 ms a frame.
- * The span is assumed not to cross 0 degrees, which the fan never does. */
+ * ten times the pixels for the same result, and on the device that was 4 fps. And the
+ * cut is a cross product, not an atan2 per pixel: an atan2 in that loop cost 12 ms a
+ * frame. The span is assumed not to cross 0 degrees, which the fan never does. */
 static void draw_rim_arc(canvas_clip_t *clip)
 {
     const float radius = APP_RHYTHM_BOWL_R;
@@ -282,21 +286,21 @@ static void draw_rim_arc(canvas_clip_t *clip)
     const float inner_sq = (radius - reach) * (radius - reach);
     const float outer_sq = (radius + reach) * (radius + reach);
     const float limit = radius + reach;
-    const float from = APP_RHYTHM_ANGLE_MIN - APP_RHYTHM_ARC_FADE_DEG;
-    const float to = APP_RHYTHM_ANGLE_MAX + APP_RHYTHM_ARC_FADE_DEG;
+    const float from = APP_RHYTHM_ANGLE_MIN;
+    const float to = APP_RHYTHM_ANGLE_MAX;
     const float from_rad = from * APP_RHYTHM_DEG_PER_RAD;
     const float to_rad = to * APP_RHYTHM_DEG_PER_RAD;
     const float from_x = cosf(from_rad);
     const float from_y = sinf(from_rad);
     const float to_x = cosf(to_rad);
     const float to_y = sinf(to_rad);
-    /* Cross product over the radius is the sine of the angle past an end; scaling by
-     * the radius turns it into pixels, and by the fade's sine into the ramp. */
-    const float ramp_scale =
-        1.0f / (radius * sinf(APP_RHYTHM_ARC_FADE_DEG * APP_RHYTHM_DEG_PER_RAD));
-    /* Bounding box of the wedge, sampled on the outer edge: the inner edge lies
-     * inside it, so the per-pixel loop never walks the whole canvas. The direction
-     * is rotated by a constant step rather than evaluated per sample. */
+    /* Cross product over the radius is the distance past an end in pixels, so the
+     * cut lands on a half-pixel edge exactly where the end direction points. */
+    const float edge_scale = 1.0f / radius;
+    /* Bounding box of the wedge, sampled on both edges: the inner edge is not inside
+     * the outer one's box near the ends, and leaving it out chopped the stroke along
+     * a horizontal line for about eight degrees at each end. The direction is rotated
+     * by a constant step rather than evaluated per sample. */
     float box_min_x = APP_RHYTHM_CX + limit;
     float box_max_x = APP_RHYTHM_CX - limit;
     float box_min_y = APP_RHYTHM_CY + limit;
@@ -307,12 +311,15 @@ static void draw_rim_arc(canvas_clip_t *clip)
     float ux = from_x;
     float uy = from_y;
     for (int i = 0; i <= samples; ++i) {
-        const float px = APP_RHYTHM_CX + ux * limit;
-        const float py = APP_RHYTHM_CY + uy * limit;
-        box_min_x = px < box_min_x ? px : box_min_x;
-        box_max_x = px > box_max_x ? px : box_max_x;
-        box_min_y = py < box_min_y ? py : box_min_y;
-        box_max_y = py > box_max_y ? py : box_max_y;
+        for (int k = 0; k < 2; ++k) {
+            const float r = k == 0 ? limit : radius - reach;
+            const float px = APP_RHYTHM_CX + ux * r;
+            const float py = APP_RHYTHM_CY + uy * r;
+            box_min_x = px < box_min_x ? px : box_min_x;
+            box_max_x = px > box_max_x ? px : box_max_x;
+            box_min_y = py < box_min_y ? py : box_min_y;
+            box_max_y = py > box_max_y ? py : box_max_y;
+        }
         const float next_x = ux * step_c - uy * step_s;
         uy = ux * step_s + uy * step_c;
         ux = next_x;
@@ -380,13 +387,18 @@ static void draw_rim_arc(canvas_clip_t *clip)
                 if (coverage <= 0.0f) {
                     continue;
                 }
-                const float ramp_in = (from_x * dy - from_y * dx) * ramp_scale;
-                const float ramp_out = (to_y * dx - to_x * dy) * ramp_scale;
-                const float ramp = ramp_in < ramp_out ? ramp_in : ramp_out;
-                if (ramp <= 0.0f) {
+                /* One pixel of anti-aliasing across each radial cut, and nothing
+                 * beyond it: the arc stops where the fan stops. */
+                const float cut_in = (from_x * dy - from_y * dx) * edge_scale + 0.5f;
+                const float cut_out = (to_y * dx - to_x * dy) * edge_scale + 0.5f;
+                float edge = cut_in < cut_out ? cut_in : cut_out;
+                if (edge <= 0.0f) {
                     continue;
                 }
-                const float alpha_f = coverage * (ramp > 1.0f ? 1.0f : ramp);
+                if (edge > 1.0f) {
+                    edge = 1.0f;
+                }
+                const float alpha_f = coverage * edge;
                 blend_pixel(clip, x, y, color,
                             alpha_f >= 1.0f ? 256u : (uint32_t)(alpha_f * 256.0f));
             }

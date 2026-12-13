@@ -54,11 +54,10 @@ extern "C" {
  * that stretch is the one bright thing in the field and it is drawn heavier than the
  * track it sits on. */
 #define APP_RHYTHM_ARC_ACTIVE_HALF_W 2.8f
-/** Outside edge of the soft halo around the live stretch, and how far past the fan's
- * ends the highlight fades out. Together they keep the highlight from ending as a
- * chopped-off stroke, and read as the arc glowing rather than as a painted wedge. */
+/** Outside edge of the soft halo around the live stretch: it fades outward over the
+ * last few pixels so the arc reads as glowing rather than as a wider stroke. The
+ * halo ends with the arc at the fan's own ends, on the same straight radial cut. */
 #define APP_RHYTHM_ARC_GLOW_HALF_W 7.0f
-#define APP_RHYTHM_ARC_FADE_DEG 7.0f
 #define APP_RHYTHM_ANGLE_MIN 60.0f
 #define APP_RHYTHM_ANGLE_MAX 120.0f
 

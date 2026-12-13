@@ -33,8 +33,8 @@ into it.
 A catch only counts inside the fan, so the field spends its colour on exactly one
 thing: which stretch of the rim is live. The rail is drawn at background weight, the
 rim's full circle is a dim track showing the range the arc can travel over, and the
-fan's own span is the only bright mark: wider than the track, glowing, fading out
-over 7 degrees at both ends. The rest is dark on purpose. A lit rail buried the quiet
+fan's own span is the only bright mark: wider than the track, glowing, and cut off on
+a straight radial edge at both ends. The rest is dark on purpose. A lit rail buried the quiet
 blue needles, and a uniformly bright rim said every part of the circle was live.
 
 The field fills
