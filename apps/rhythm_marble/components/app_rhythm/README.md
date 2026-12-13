@@ -25,7 +25,7 @@ because every dirty rectangle is canvas-local.
 ## Threading and ownership
 
 - `app_rhythm_create()` must run on the application task after GSP started.
-- The 25 ms tick is a GSP timer, so it runs in render-task context; Canvas
+- The 20 ms tick is a GSP timer, so it runs in render-task context; Canvas
   invalidation from there is legal.
 - The draw callback runs in render-task context and must not block or call a
   GSP API that changes state. It reads `state->draw`, a copy the tick makes right
@@ -49,8 +49,10 @@ retracting needle or a moved ball repaints what it vacated.
 
 The two are merged into one present whenever the union wastes less than
 `APP_RHYTHM_MERGE_WASTE_PX` (5000 px) on pixels neither region needs: a present
-costs ~9 ms whatever its area, while drawing costs ~0.5 us per pixel. The ball
-rides the tips most of the time, so the waste is usually small.
+costs ~9 ms whatever its area, while drawing costs ~0.5 us per pixel, so up to
+5000 wasted pixels (~1.6 ms) is worth paying to drop a whole present. Since a loud
+beat now throws the ball clear of the fan, the rectangles merge on quiet frames and
+stay separate on loud ones.
 
 A refused invalidation is not dropped. `esp_gsp_canvas_invalidate_dirty()` can
 return non-`ESP_GSP_OK` when the renderer's queue is full, and the previous frame
@@ -59,21 +61,20 @@ of the ball's orange rim stuck to the surface until the ball came back. The
 refused rectangle is unioned into a pending rectangle and folded into the next
 tick's fan invalidation, so the area is always repainted once more.
 
-Measured on device (25 ms tick, 480x480 CO5300):
+Measured on device (20 ms tick, 480x480 CO5300):
 
 | Work | Cost |
 | --- | --- |
 | Draw the 216x57 fan | 4.1 ms |
 | Draw the 44x39 ball | 1.3 ms |
 | One present | ~9 ms, independent of area |
-| Frame while the ball rides the tips (one merged present) | ~24 ms, 41 fps |
-| Frame while the ball is mid-field (two presents) | ~30 ms, 33 fps |
+| Frame with the fan + ball dirty | ~23 ms, 43 fps |
 
-The ball now leaves the fan on a loud beat, so on most frames the two rectangles
-are far apart, the waste exceeds the threshold, and they go out as two presents:
-that is the 33 fps row. Raising `APP_RHYTHM_MERGE_WASTE_PX` past the area of a
-whole-field union would trade the second present for a full-frame transfer, which
-costs more than it saves at this panel's bandwidth.
+The tick period is not free to choose. The timer runs on the render task, which
+services it once per loop, so a period that does not fit inside a frame is rounded
+up to the next multiple: a 25 ms tick measured **33.3 fps** (exactly 30 ms) with
+the same code that renders 43 fps at 20 ms. Any change here needs a fresh
+measurement, not an estimate.
 
 Frame rate is set by the present path, not by the dirty area: shrinking the crown
 from a 232x77 fan to 205x50 and going from five presents per frame to two moved the

@@ -16,7 +16,7 @@
 
 static const char *TAG = "app.rhythm";
 
-#define APP_RHYTHM_TICK_MS 25
+#define APP_RHYTHM_TICK_MS 20
 #define APP_RHYTHM_TICK_S (APP_RHYTHM_TICK_MS / 1000.0f)
 #define APP_RHYTHM_DEG_PER_RAD 0.0174532925f
 /* Half width of the rim arc stroke. The needle's own half width is shared with
