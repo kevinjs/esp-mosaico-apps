@@ -213,10 +213,10 @@ static uint16_t needle_color(float amplitude)
     return rgb((uint8_t)r, (uint8_t)g, (uint8_t)b);
 }
 
-/* The rim arc is a fixed circle and must stay one: every needle tail sits on it,
- * so chaining capsules through those tails at a constant radius draws the arc
- * with a 0.01 px chord error. Needles go first and the arc paints over their
- * tails, which keeps the arc unbroken no matter how loud a band is. */
+/* The rim arc is a fixed circle and must stay one: every needle hangs above it,
+ * so chaining capsules through the rim at a constant radius draws the arc with a
+ * 0.01 px chord error. Needles go first and the arc paints over the gap below
+ * them, which keeps the arc unbroken no matter how loud a band is. */
 static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
 {
     const uint16_t arc_color = rgb(25, 211, 255);
@@ -226,18 +226,21 @@ static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
         const float angle = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
         const float dir_x = cosf(angle);
         const float dir_y = sinf(angle);
-        const float base_x = APP_RHYTHM_CX + dir_x * APP_RHYTHM_BOWL_R;
-        const float base_y = APP_RHYTHM_CY + dir_y * APP_RHYTHM_BOWL_R;
+        const float base_r = app_rhythm_needle_base_r(i);
+        const float base_x = APP_RHYTHM_CX + dir_x * base_r;
+        const float base_y = APP_RHYTHM_CY + dir_y * base_r;
         const float tip_x = APP_RHYTHM_CX + dir_x * model->radius[i];
         const float tip_y = APP_RHYTHM_CY + dir_y * model->radius[i];
         draw_capsule(clip, base_x, base_y, tip_x, tip_y, APP_RHYTHM_NEEDLE_HALF_W,
                      needle_color(model->amp[i]));
+        const float arc_x = APP_RHYTHM_CX + dir_x * APP_RHYTHM_BOWL_R;
+        const float arc_y = APP_RHYTHM_CY + dir_y * APP_RHYTHM_BOWL_R;
         if (i > 0) {
-            draw_capsule(clip, previous_x, previous_y, base_x, base_y,
+            draw_capsule(clip, previous_x, previous_y, arc_x, arc_y,
                          APP_RHYTHM_ARC_HALF_W, arc_color);
         }
-        previous_x = base_x;
-        previous_y = base_y;
+        previous_x = arc_x;
+        previous_y = arc_y;
     }
 }
 

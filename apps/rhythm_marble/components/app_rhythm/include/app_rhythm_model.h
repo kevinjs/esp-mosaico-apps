@@ -26,13 +26,23 @@ extern "C" {
 #define APP_RHYTHM_CY 240.0f
 #define APP_RHYTHM_BOWL_R 205.0f
 #define APP_RHYTHM_BALL_R 16.0f
-/** Needle tail radius is the rim itself; these are the tip radii the tips sweep
- * between, measured from the centre, so a louder band pulls the tip inward. The
- * rest radius is the rim, not short of it: a resting needle then lies inside the
- * arc stroke, so the needle surface and the arc surface are the same circle and
- * the ball can roll from one onto the other without a step. */
-#define APP_RHYTHM_NEEDLE_REST_R APP_RHYTHM_BOWL_R
+/** The needle layer floats above the arc. Tails sit `NEEDLE_GAP` inside the rim
+ * stroke and every needle keeps `NEEDLE_REST_LEN` of visible length, so even a
+ * silent band is drawn as a short stroke with a dark band under it: the comb and
+ * the ball it carries read as one layer resting on the arc rather than as teeth
+ * cut into it. */
+#define APP_RHYTHM_NEEDLE_GAP 7.0f
+#define APP_RHYTHM_NEEDLE_REST_LEN 3.0f
+/** Tip radius of a fully lit band at the middle of the fan. */
 #define APP_RHYTHM_NEEDLE_PEAK_R 175.0f
+/** Tip radius at rest in the middle of the fan: the base the tips start from. */
+#define APP_RHYTHM_NEEDLE_REST_R \
+    (APP_RHYTHM_BOWL_R - APP_RHYTHM_NEEDLE_GAP - APP_RHYTHM_NEEDLE_REST_LEN)
+/** Needles at each end of the fan blend back into the arc across this many
+ * needles. Without the taper the end needles stand as radial walls a few degrees
+ * outside the fan, and a ball rolling along the arc rattles against their sides in
+ * a spot where nothing is drawn under it. */
+#define APP_RHYTHM_NEEDLE_TAPER 6
 /** Half width of the drawn needle capsule. The renderer draws it and the model
  * adds it to the ball radius, so the ball stops on the needle's visible end
  * instead of stopping one half-width short of it. */
@@ -72,6 +82,14 @@ void app_rhythm_model_init(app_rhythm_model_t *model);
 
 /** Angle in degrees of one needle, from the right side toward the left. */
 float app_rhythm_needle_angle(int index);
+
+/** 0..1 blend of one needle into the arc, 1 in the middle of the fan and 0 at
+ * its two ends. Both the drawing and the collision scale the layer offset by it. */
+float app_rhythm_needle_taper(int index);
+
+/** Radius of one needle's tail: the rim minus the tapered floating offset. The
+ * renderer draws from here and the model collides from here. */
+float app_rhythm_needle_base_r(int index);
 
 /** Interpolated needle tip radius at a screen angle (degrees, y down). */
 float app_rhythm_model_radius_at(const app_rhythm_model_t *model, float angle_deg);

@@ -113,10 +113,10 @@ amplified every band to its maximum, and a per-band auto-range collapsed to zero
 a steady loop.
 
 The ball rolls on the rim arc and on the 48 needle capsules. Each capsule is the
-wall the renderer draws: tail on the rim, rounded cap on the tip, half width
-`APP_RHYTHM_NEEDLE_HALF_W`. The same `radius[]` array feeds the drawing and the
-collision, and both compute the endpoints with the same `cosf`/`sinf`, so what you
-see is literally what the ball hits. Four details make the contact behave:
+wall the renderer draws: tail on the floating layer's base, rounded cap on the tip,
+half width `APP_RHYTHM_NEEDLE_HALF_W`. The same `radius[]` array feeds the drawing
+and the collision, and both compute the endpoints with the same `cosf`/`sinf`, so
+what you see is literally what the ball hits. Four details make the contact behave:
 
 - the wall is **each needle's own capsule**, not the polyline between neighbouring
   tips. The polyline is a chord that spans the gap between two needles, so where
@@ -132,14 +132,21 @@ see is literally what the ball hits. Four details make the contact behave:
   bare ball radius, so the ball rests on the drawn end of the needle instead of
   1.6 px inside the capsule, which read as bouncing before touching.
 
-The rest tip radius is the rim itself (`APP_RHYTHM_NEEDLE_REST_R ==
-APP_RHYTHM_BOWL_R`) and the rim limit subtracts the arc stroke
-(`BOWL_R - BALL_R - ARC_HALF_W`). Both put the ball's surface on the same circle
-whether it is on the arc or on a resting needle, so a ball rolling along the rim
-rolls into the fan with no step; with a 6 px shorter rest radius the ball used to
-jump 8 px inward the moment it crossed 120°, over needles it never appeared to
-touch. For the same reason the needle search runs over the whole circle instead of
-a 60..120° gate: the end needles stay solid from outside the fan.
+The needle layer floats above the arc instead of being cut into it: tails sit
+`APP_RHYTHM_NEEDLE_GAP` (7 px) inside the rim and every needle keeps
+`APP_RHYTHM_NEEDLE_REST_LEN` (3 px) of stroke, so even a silent band is a short
+mark with a dark band under it, and the ball that lands there rests on that layer
+rather than on the arc. The layer, not the arc, is then the ball's surface in the
+fan, which is why the gap stays visible around the ball.
+
+That offset is tapered over `APP_RHYTHM_NEEDLE_TAPER` (6) needles at each end with
+a smoothstep, so the outermost needles melt back into the arc. Without the taper
+the end needles stand as radial walls a couple of degrees outside the fan, and a
+ball rolling along the arc rattles against their sides — a run of small bounces in
+a place with no ink under it, taken for an irregular outer boundary. The flat start
+of the smoothstep is what makes the ball settle onto the layer without a step. The
+needle search itself runs over the whole circle rather than a 60..120° gate, because
+the taper already makes the boundary harmless.
 
 The ball is pushed back out unconditionally, because the surface also moves by
 itself and can swallow the ball between two frames. The rim stays as a
