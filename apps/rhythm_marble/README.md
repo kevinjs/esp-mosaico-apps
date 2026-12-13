@@ -82,8 +82,18 @@ Application components:
 - `components/app_rhythm/ui/main.json`: authored scene; generated bindings and bundles stay in the build.
 
 There is no PC host backend in this app. `project sim` looks for one under
-`components/*/host`, so it is unavailable until a desktop Canvas target is added;
-the field only draws through `esp_gsp_canvas_set_draw_cb()`.
+`components/*/host`, so without it the CLI packs `ui/main.json` and only previews
+the scene: layout, fonts, colours and the label bar, no needles and no ball,
+because the field draws through `esp_gsp_canvas_set_draw_cb()`:
+
+```sh
+python mosaico.py project sim --project projects/esp_mosaico_apps/apps/rhythm_marble
+```
+
+Adding `components/app_rhythm/host/CMakeLists.txt` re-enables the native preview,
+because the GSP simulator honours Canvas draw callbacks for hosts advertising
+`bridge_media_version: 1`. Such a host adapter must feed a synthetic spectrum
+instead of `app_audio`, which depends on the codec, the BSP and FreeRTOS.
 
 Dependency direction is `main -> app_rhythm -> ESP-GSP`,
 `main -> app_audio -> BSP codec`, `main -> app_display -> BSP/ESP-GSP`, and
