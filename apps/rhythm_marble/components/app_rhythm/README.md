@@ -44,8 +44,8 @@ because every dirty rectangle is canvas-local.
 Per-needle invalidation overflows LVGL's `LV_INV_BUF_SIZE` (32) and degrades every
 frame to a full repaint; with exactly 32 entries nothing merges and the fragmented
 flushes ghost the ring. This component issues two tight rectangles instead: the
-needle fan and the ball, each unioned with its own previous position so a
-retracting needle or a moved ball repaints what it vacated.
+needle fan and the ball, each unioned with its own recent positions so a retracting
+needle or a moved ball repaints what it vacated.
 
 The two are merged into one present whenever the union wastes less than
 `APP_RHYTHM_MERGE_WASTE_PX` (5000 px) on pixels neither region needs: a present
@@ -54,12 +54,19 @@ costs ~9 ms whatever its area, while drawing costs ~0.5 us per pixel, so up to
 beat now throws the ball clear of the fan, the rectangles merge on quiet frames and
 stay separate on loud ones.
 
-A refused invalidation is not dropped. `esp_gsp_canvas_invalidate_dirty()` can
-return non-`ESP_GSP_OK` when the renderer's queue is full, and the previous frame
-then stays on screen until that area is dirtied again, which showed up as a shard
-of the ball's orange rim stuck to the surface until the ball came back. The
-refused rectangle is unioned into a pending rectangle and folded into the next
-tick's fan invalidation, so the area is always repainted once more.
+An invalidation can be lost without an error. The timer runs on the render task, so
+a tick lands while a frame is already in flight, and a dirty request issued then is
+absorbed rather than queued; the call still returns `ESP_GSP_OK`. The old bookkeeping
+dropped that frame's rectangle and moved on, so the ball's footprint from the
+skipped frame stayed on screen as a shard of its orange rim until something else
+repainted that spot — exactly the reported symptom, which is why the ball's previous
+position alone is not enough.
+
+Both regions therefore keep `APP_RHYTHM_DAMAGE_FRAMES` (3) rectangles and every
+submission is the union of all of them, so the area dirtied two frames ago is
+dirtied again now. One lost frame is covered by that window; the ball moves at most
+7 px per tick, so the window costs about 2000 px of extra drawing. A request that
+does return an error is kept in `pending_rect` and folded into the next tick.
 
 Measured on device (20 ms tick, 480x480 CO5300):
 
@@ -105,28 +112,38 @@ slope limit per frame. Two normalizers were tried and removed: a global gain
 amplified every band to its maximum, and a per-band auto-range collapsed to zero on
 a steady loop.
 
-The ball rolls on the rim outside the fan and on the needle tips inside it. The
-tips are the only moving wall, and the same `radius[]` array feeds the drawing and
-the collision, so what you see is literally what the ball hits. Four details make
-the contact behave:
+The ball rolls on the rim arc and on the 48 needle capsules. Each capsule is the
+wall the renderer draws: tail on the rim, rounded cap on the tip, half width
+`APP_RHYTHM_NEEDLE_HALF_W`. The same `radius[]` array feeds the drawing and the
+collision, and both compute the endpoints with the same `cosf`/`sinf`, so what you
+see is literally what the ball hits. Four details make the contact behave:
 
-- the reflection normal is the **segment's** normal, not the radial one, which is
-  what lets the waveform steer the bounce;
-- a segment is 4.6 px and the ball is 16 px, so the ball covers about seven of
-  them and only the nearest may supply the normal, or it reflects off a
-  neighbour's slope and appears to pass through;
+- the wall is **each needle's own capsule**, not the polyline between neighbouring
+  tips. The polyline is a chord that spans the gap between two needles, so where
+  neighbours differ in amplitude the ball was pushed by a surface carrying no ink:
+  it bounced in mid air over the quiet blue needles next to a loud orange one,
+  which is the single most reported symptom of this field;
+- the normal runs from the contact point to the ball, so a landing on a rounded
+  cap still tilts and the waveform steers the bounce;
+- a segment is 4.6 px and the ball is 16 px, so it covers several needles and only
+  the nearest may supply the normal, or it reflects off a neighbour's cap and
+  appears to pass through;
 - the contact distance is `APP_RHYTHM_BALL_R + APP_RHYTHM_NEEDLE_HALF_W`, not the
-  bare ball radius, so the ball rests on the drawn end of the needle. With the
-  bare radius it stopped 1.6 px inside the capsule and read as bouncing before
-  touching, most visibly on the short quiet needles on the left of the arc;
-- the ball is pushed back out unconditionally, because the surface also moves by
-  itself and can swallow the ball between two frames. The rim stays as a
-  non-reflecting backstop so a collapsing valley cannot leak the ball out.
+  bare ball radius, so the ball rests on the drawn end of the needle instead of
+  1.6 px inside the capsule, which read as bouncing before touching.
 
-The polyline gate also runs past the fan, `APP_RHYTHM_FAN_MARGIN_DEG` (6°) on each
-side, because a 16 px ball touches the end needles while its centre is still
-outside the fan; with the strict 60..120° gate the ball could sit on the rim
-overlapping them and then jump when it crossed the boundary.
+The rest tip radius is the rim itself (`APP_RHYTHM_NEEDLE_REST_R ==
+APP_RHYTHM_BOWL_R`) and the rim limit subtracts the arc stroke
+(`BOWL_R - BALL_R - ARC_HALF_W`). Both put the ball's surface on the same circle
+whether it is on the arc or on a resting needle, so a ball rolling along the rim
+rolls into the fan with no step; with a 6 px shorter rest radius the ball used to
+jump 8 px inward the moment it crossed 120°, over needles it never appeared to
+touch. For the same reason the needle search runs over the whole circle instead of
+a 60..120° gate: the end needles stay solid from outside the fan.
+
+The ball is pushed back out unconditionally, because the surface also moves by
+itself and can swallow the ball between two frames. The rim stays as a
+non-reflecting backstop so a collapsing valley cannot leak the ball out.
 
 Physics sub-steps are capped at 4 px of travel so a fast ball cannot skip a single
 loud tip. Gravity is 220 px/s² with restitution 0.96, and speed is capped at

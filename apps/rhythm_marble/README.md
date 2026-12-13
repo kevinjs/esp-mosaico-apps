@@ -23,8 +23,9 @@ producer, so it needs a host drawing target before simulation is meaningful.
 ## What the field does
 
 A stationary rim arc carries 48 needles that reach inward toward the centre as the
-music plays, and the ball bounces on the polyline through those tips: the surface
-moves, so the bounce direction is not predictable from the song. The field fills
+music plays, and the ball bounces on those needles themselves: the wall is the
+capsule the renderer draws, so the surface moves and the bounce direction is not
+predictable from the song. The field fills
 the whole 480x480 panel: there is no label strip, no score and no player chrome.
 Audio comes from a built-in 120 BPM synth, so the app makes sound with no assets
 and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`.
@@ -65,17 +66,18 @@ and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`
    and the ring looks frozen. `app_audio_fft.c` scales by `4/(N*32768)` (full
    scale plus the Hann coherent gain); a real spectrum then reads 0.2-0.9 with
    visible motion per beat.
-4. **The draw callback must not read live state, and a refused invalidation must
-   not be dropped.** Both produced the same symptom: an orange shard of the ball's
+4. **The draw callback must not read live state, and a lost invalidation must not
+   be forgotten.** Both produced the same symptom: an orange shard of the ball's
    rim left on the surface until the ball touched that spot again. The tick steps
    the model and only then computes dirty rectangles, but the renderer may run the
    callback after the following tick, so drawing `state->model` painted the ball
    outside the rectangle that had just been registered; the tick now copies the
-   model into `state->draw` and the callback reads only that. Separately,
-   `esp_gsp_canvas_invalidate_dirty()` can refuse a rectangle when the queue is
-   full, and the old frame then stays up until something else dirties the area; a
-   refused rectangle is now carried in `state->pending_rect` and folded into the
-   next tick.
+   model into `state->draw` and the callback reads only that. Separately, a tick
+   that lands while a frame is in flight has its dirty request absorbed rather than
+   queued and still gets `ESP_GSP_OK` back, so the frame it should have repainted
+   was never repainted; each region now carries three frames of damage and
+   resubmits all of it, and a request that really errors is kept in
+   `state->pending_rect`.
 
 Audio memory follows the same rule set: the PCM ring lives in PSRAM, only the
 staging block handed to the codec is internal RAM (I2S DMA cannot read PSRAM),

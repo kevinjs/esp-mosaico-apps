@@ -19,14 +19,16 @@ static const char *TAG = "app.rhythm";
 #define APP_RHYTHM_TICK_MS 20
 #define APP_RHYTHM_TICK_S (APP_RHYTHM_TICK_MS / 1000.0f)
 #define APP_RHYTHM_DEG_PER_RAD 0.0174532925f
-/* Half width of the rim arc stroke. The needle's own half width is shared with
- * the model, which widens the contact distance by it. */
-#define APP_RHYTHM_ARC_HALF_W 1.6f
 #define APP_RHYTHM_RECT_MARGIN 4.0f
 #define APP_RHYTHM_BALL_RIM_W 3.5f
 /* Pixels of a merged rectangle that may be repainted for nothing: ~5000 px is
  * ~2 ms of drawing, which is cheaper than the ~9 ms second present it avoids. */
 #define APP_RHYTHM_MERGE_WASTE_PX 5000
+/* Dirty rectangles carried forward. An invalidation is silently dropped while a
+ * frame is in flight, so the area submitted one frame ago must be submitted
+ * again; three frames survive a drop without turning the ball's rectangle into a
+ * trail across the field. */
+#define APP_RHYTHM_DAMAGE_FRAMES 3
 
 /* The field is a Canvas: the renderer hands back only the dirty rows, so the
  * whole bowl is redrawn per region instead of being tracked as objects. */
@@ -41,11 +43,14 @@ struct app_rhythm {
      * shard of the ball behind. */
     app_rhythm_model_t draw;
     void *timer;
-    gsp_rect_t needle_rect;
-    gsp_rect_t ball_rect;
+    /* Rolling damage per region. Slot `damage_next` is the current frame; every
+     * submission is the union of all filled slots, so the area dirtied two frames
+     * ago is still dirtied now. */
+    gsp_rect_t needle_damage[APP_RHYTHM_DAMAGE_FRAMES];
+    gsp_rect_t ball_damage[APP_RHYTHM_DAMAGE_FRAMES];
+    int damage_next;
+    int damage_filled;
     gsp_rect_t pending_rect;
-    bool needle_rect_valid;
-    bool ball_rect_valid;
     bool pending_valid;
     float radius_cache[APP_RHYTHM_BANDS];
     uint32_t bands;
@@ -155,7 +160,7 @@ static void fill_field(canvas_clip_t *clip)
 }
 
 /* Anti-aliased capsule from a to b. Coverage is the analytic distance to the
- * segment, so short needles and the wave polyline stay smooth at any angle. */
+ * segment, so the needles and the chained rim stay smooth at any angle. */
 static void draw_capsule(canvas_clip_t *clip, float ax, float ay, float bx, float by,
                          float half_width, uint16_t color)
 {
@@ -411,31 +416,32 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
         state->radius_cache[i] = state->model.radius[i];
     }
 
-    gsp_rect_t needle = state->needle_rect;
-    if (needles_moved) {
-        const gsp_rect_t current = needle_bounds(&state->model);
-        /* Union with the previous frame so a retracting needle repaints the rows
-         * it vacated. */
-        needle = state->needle_rect_valid ? rect_union(state->needle_rect, current) : current;
-        state->needle_rect = current;
-        state->needle_rect_valid = true;
+    const gsp_rect_t needle_now = needle_bounds(&state->model);
+    const gsp_rect_t ball_now = ball_bounds(state->model.ball_x, state->model.ball_y);
+    state->needle_damage[state->damage_next] = needle_now;
+    state->ball_damage[state->damage_next] = ball_now;
+    if (state->damage_filled < APP_RHYTHM_DAMAGE_FRAMES) {
+        ++state->damage_filled;
     }
+    gsp_rect_t needle = needle_now;
+    gsp_rect_t ball_union = ball_now;
+    for (int i = 0; i < state->damage_filled; ++i) {
+        needle = rect_union(needle, state->needle_damage[i]);
+        ball_union = rect_union(ball_union, state->ball_damage[i]);
+    }
+    state->damage_next = (state->damage_next + 1) % APP_RHYTHM_DAMAGE_FRAMES;
+
     if (state->pending_valid) {
-        /* A present the renderer refused last time; it still needs one. */
+        /* A request the renderer refused outright; it still owes a repaint. */
         needle = rect_union(needle, state->pending_rect);
         needles_moved = true;
         state->pending_valid = false;
     }
-    const gsp_rect_t ball = ball_bounds(state->model.ball_x, state->model.ball_y);
-    const gsp_rect_t ball_union =
-        state->ball_rect_valid ? rect_union(state->ball_rect, ball) : ball;
-    state->ball_rect = ball;
-    state->ball_rect_valid = true;
 
     /* A present costs ~9 ms whatever its area, while drawing costs ~0.5 us per
      * pixel, so merging two regions is worth it as long as the union wastes less
-     * than that. The ball rides the tips most of the time, which makes the waste
-     * small; when it flies off, two presents are cheaper than one big repaint. */
+     * than that. While the ball is over the fan the waste is small; when it flies
+     * to the middle, two presents are cheaper than one big repaint. */
     if (needles_moved) {
         const gsp_rect_t both = rect_union(needle, ball_union);
         const int32_t both_px =

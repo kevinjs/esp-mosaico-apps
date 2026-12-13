@@ -27,21 +27,21 @@ extern "C" {
 #define APP_RHYTHM_BOWL_R 205.0f
 #define APP_RHYTHM_BALL_R 16.0f
 /** Needle tail radius is the rim itself; these are the tip radii the tips sweep
- * between, measured from the centre, so a louder band pulls the tip inward.
- * The tips double as the collision surface inside the fan: the ball bounces on
- * the polyline through them, so the waveform decides the bounce direction. */
-#define APP_RHYTHM_NEEDLE_REST_R 199.0f
+ * between, measured from the centre, so a louder band pulls the tip inward. The
+ * rest radius is the rim, not short of it: a resting needle then lies inside the
+ * arc stroke, so the needle surface and the arc surface are the same circle and
+ * the ball can roll from one onto the other without a step. */
+#define APP_RHYTHM_NEEDLE_REST_R APP_RHYTHM_BOWL_R
 #define APP_RHYTHM_NEEDLE_PEAK_R 175.0f
 /** Half width of the drawn needle capsule. The renderer draws it and the model
  * adds it to the ball radius, so the ball stops on the needle's visible end
  * instead of stopping one half-width short of it. */
 #define APP_RHYTHM_NEEDLE_HALF_W 1.6f
+/** Half width of the rim arc stroke. The ball rolls on its inner edge, so the
+ * rim limit has to subtract it or the ball sinks 1.6 px into the arc. */
+#define APP_RHYTHM_ARC_HALF_W 1.6f
 #define APP_RHYTHM_ANGLE_MIN 60.0f
 #define APP_RHYTHM_ANGLE_MAX 120.0f
-/** Degrees the needle surface extends past the fan on each side. A 16 px ball
- * touches the end needles while its centre is still outside the fan, and the rim
- * alone would let it sit there overlapping them. */
-#define APP_RHYTHM_FAN_MARGIN_DEG 6.0f
 
 /** Immutable input for one model step: normalized 0..1 band energies. */
 typedef struct {
@@ -80,8 +80,8 @@ float app_rhythm_model_radius_at(const app_rhythm_model_t *model, float angle_de
 void app_rhythm_model_set_spectrum(app_rhythm_model_t *model,
                                    const app_rhythm_spectrum_t *spectrum);
 
-/** Advances gravity and the collisions (fixed rim outside the fan, needle tips
- * inside it) by dt seconds, clamped to 1..100 ms. */
+/** Advances gravity and the collisions (the rim circle plus every drawn needle
+ * capsule) by dt seconds, clamped to 1..100 ms. */
 void app_rhythm_model_step(app_rhythm_model_t *model, float dt);
 
 #ifdef __cplusplus
