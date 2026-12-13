@@ -17,10 +17,12 @@ extern "C" {
 #define APP_RHYTHM_FIELD_H 400
 
 /** Bowl geometry in canvas coordinates (y grows downward). The needle fan is
- * drawn on the lower arc; the ball bounces inside the whole circle. */
+ * drawn on the lower arc; the ball bounces inside the whole circle. The circle
+ * must fit the field: CY - BOWL_R = 14 above, and CY + BOWL_R + NEEDLE_MAX = 392
+ * below, so the longest needle still lands inside the 400 px canvas. */
 #define APP_RHYTHM_CX 240.0f
-#define APP_RHYTHM_CY 110.0f
-#define APP_RHYTHM_BOWL_R 200.0f
+#define APP_RHYTHM_CY 184.0f
+#define APP_RHYTHM_BOWL_R 170.0f
 #define APP_RHYTHM_BALL_R 14.0f
 #define APP_RHYTHM_NEEDLE_MAX 38.0f
 #define APP_RHYTHM_ANGLE_MIN 28.0f
