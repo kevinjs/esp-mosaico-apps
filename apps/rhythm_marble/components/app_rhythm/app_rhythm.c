@@ -407,7 +407,7 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
     state->ball_rect_valid = true;
 
     /* Each invalidation costs a TE-synced commit, so overlapping regions become
-     * one; otherwise the corona and the ball travel independently. */
+     * one; otherwise the needle fan and the ball travel independently. */
     if (needles_moved && rects_touch(needle, ball_union)) {
         invalidate(state, rect_union(needle, ball_union));
     } else {

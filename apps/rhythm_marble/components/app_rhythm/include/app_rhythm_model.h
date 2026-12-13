@@ -27,7 +27,9 @@ extern "C" {
 #define APP_RHYTHM_BOWL_R 205.0f
 #define APP_RHYTHM_BALL_R 16.0f
 /** Needle tail radius is the rim itself; these are the tip radii the tips sweep
- * between, measured from the centre, so a louder band pulls the tip inward. */
+ * between, measured from the centre, so a louder band pulls the tip inward.
+ * The tips double as the collision surface inside the fan: the ball bounces on
+ * the polyline through them, so the waveform decides the bounce direction. */
 #define APP_RHYTHM_NEEDLE_REST_R 199.0f
 #define APP_RHYTHM_NEEDLE_PEAK_R 175.0f
 #define APP_RHYTHM_ANGLE_MIN 60.0f
@@ -45,6 +47,7 @@ typedef struct {
 typedef struct {
     float amp[APP_RHYTHM_BANDS];    /*!< Smoothed band amplitude, 0..1 */
     float radius[APP_RHYTHM_BANDS]; /*!< Needle tip radius at each band */
+    float tip_min;                  /*!< Deepest tip radius, the collision gate */
     float ball_x;
     float ball_y;
     float ball_vx;
@@ -67,7 +70,8 @@ float app_rhythm_model_radius_at(const app_rhythm_model_t *model, float angle_de
 void app_rhythm_model_set_spectrum(app_rhythm_model_t *model,
                                    const app_rhythm_spectrum_t *spectrum);
 
-/** Advances gravity, wall and bowl collisions by dt seconds (clamped 1..100 ms). */
+/** Advances gravity and the collisions (fixed rim outside the fan, needle tips
+ * inside it) by dt seconds, clamped to 1..100 ms. */
 void app_rhythm_model_step(app_rhythm_model_t *model, float dt);
 
 #ifdef __cplusplus

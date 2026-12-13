@@ -23,10 +23,11 @@ producer, so it needs a host drawing target before simulation is meaningful.
 ## What the field does
 
 A stationary rim arc carries 48 needles that reach inward toward the centre as the
-music plays; the ball bounces inside the circle. The field fills the whole 480x480
-panel: there is no label strip, no score and no player chrome. Audio comes from a
-built-in 120 BPM synth, so the app makes sound with no assets and no network; an
-A2DP sink producer can be added behind `app_audio_spectrum()`.
+music plays, and the ball bounces on the polyline through those tips: the surface
+moves, so the bounce direction is not predictable from the song. The field fills
+the whole 480x480 panel: there is no label strip, no score and no player chrome.
+Audio comes from a built-in 120 BPM synth, so the app makes sound with no assets
+and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`.
 
 | Component | Responsibility |
 | --- | --- |

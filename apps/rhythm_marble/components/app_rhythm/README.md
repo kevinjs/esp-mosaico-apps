@@ -1,7 +1,7 @@
 # app_rhythm
 
-Draws the ball field: a stationary rim arc with 48 needles hanging inward from it
-plus a ball that bounces inside the circle. The field covers the whole 480x480
+Draws the ball field: a stationary rim arc with 48 needles reaching inward from it
+plus a ball that bounces on those needle tips. The field covers the whole 480x480
 panel; there is no label strip. The model is pure C with no allocation, no locks
 and no globals; the drawing half is a GSP Canvas producer.
 
@@ -75,10 +75,22 @@ slope limit per frame. Two normalizers were tried and removed: a global gain
 amplified every band to its maximum, and a per-band auto-range collapsed to zero on
 a steady loop.
 
-The ball rolls on the solid rim and the needles hang inward from that same rim, so
-the collision surface is a fixed circle and never follows the music. Gravity is
-900 px/s² with restitution 0.86, and the ball sub-steps whenever it would travel
-more than 0.8 ball radii in one tick, so a loud frame cannot tunnel it through the
-bowl. Loud frames push the ball back towards the centre (`APP_RHYTHM_WAVE_KICK`) to
-keep the motion tied to the music. The ball is drawn last, so it simply occludes
-the needles and the arc where it passes over them.
+The ball rolls on the rim outside the fan and on the needle tips inside it. The
+tips are the only moving wall, and the same `radius[]` array feeds the drawing and
+the collision, so what you see is literally what the ball hits. Three details make
+the contact behave:
+
+- the reflection normal is the **segment's** normal, not the radial one, which is
+  what lets the waveform steer the bounce;
+- a segment is 4.6 px and the ball is 16 px, so the ball covers about seven of
+  them and only the nearest may supply the normal, or it reflects off a
+  neighbour's slope and appears to pass through;
+- the ball is pushed back out unconditionally, because the surface also moves by
+  itself and can swallow the ball between two frames. The rim stays as a
+  non-reflecting backstop so a collapsing valley cannot leak the ball out.
+
+Physics sub-steps are capped at 4 px of travel so a 900 px/s ball cannot skip a
+single loud tip. Gravity is 900 px/s² with restitution 0.92, and every contact
+restores at least 180 px/s: restitution always takes energy back, and without the
+floor the ball settles into one groove and the music stops moving it. The ball is
+drawn last, so it simply occludes whatever passes under it.
