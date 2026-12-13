@@ -22,11 +22,11 @@ producer, so it needs a host drawing target before simulation is meaningful.
 
 ## What the field does
 
-A ring of 48 needles outside the bowl rim follows the music; the ball bounces
-inside the circle. The field fills the whole 480x480 panel: there is no label
-strip, no score and no player chrome. Audio comes from a built-in 120 BPM synth,
-so the app makes sound with no assets and no network; an A2DP sink producer can be
-added behind `app_audio_spectrum()`.
+A stationary rim arc carries 48 needles that reach inward toward the centre as the
+music plays; the ball bounces inside the circle. The field fills the whole 480x480
+panel: there is no label strip, no score and no player chrome. Audio comes from a
+built-in 120 BPM synth, so the app makes sound with no assets and no network; an
+A2DP sink producer can be added behind `app_audio_spectrum()`.
 
 | Component | Responsibility |
 | --- | --- |
@@ -42,12 +42,12 @@ added behind `app_audio_spectrum()`.
    (the ESP32-S3 version's 48 bands) overflows LVGL's `LV_INV_BUF_SIZE` (32) and
    every frame degrades to a full 480x480 repaint; with exactly 32 bands nothing
    merges and the fragmented flushes ghost the needle ring. Here the field is a
-   Canvas with a direct draw callback, and only the corona and the ball are
+   Canvas with a direct draw callback, and only the needle fan and the ball are
    invalidated, each unioned with its previous position. They are merged into one
    rectangle when they touch, because every invalidation is a TE-synced commit.
    The presenter advances 34 rows per commit (`drawbuf=34x1`,
    `region_capacity=32640`), so rectangle height sets the frame rate: a 160-row
-   full-width band cost five commits and 19 fps, the current corona costs two and
+   full-width band cost five commits and 19 fps, the current fan costs two and
    renders 20-25 fps.
 2. **Spectrum sampling sits immediately before the DMA write.** Sampling at the
    decoder/synth exit looks ahead by however much the ring holds (here up to

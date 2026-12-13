@@ -18,10 +18,10 @@ static const char *TAG = "app.rhythm";
 #define APP_RHYTHM_TICK_MS 20
 #define APP_RHYTHM_TICK_S (APP_RHYTHM_TICK_MS / 1000.0f)
 #define APP_RHYTHM_DEG_PER_RAD 0.0174532925f
-/* Capsule half-width for a needle and for a wave segment, plus the margin the
+/* Capsule half-width for a needle and for the rim arc, plus the margin the
  * dirty rectangle adds so coverage tails are never clipped. */
 #define APP_RHYTHM_NEEDLE_HALF_W 1.6f
-#define APP_RHYTHM_WAVE_HALF_W 1.5f
+#define APP_RHYTHM_ARC_HALF_W 1.6f
 #define APP_RHYTHM_RECT_MARGIN 4.0f
 #define APP_RHYTHM_BALL_RIM_W 3.5f
 
@@ -197,27 +197,31 @@ static uint16_t needle_color(float amplitude)
     return rgb((uint8_t)r, (uint8_t)g, (uint8_t)b);
 }
 
+/* The rim arc is a fixed circle and must stay one: every needle tail sits on it,
+ * so chaining capsules through those tails at a constant radius draws the arc
+ * with a 0.01 px chord error. Needles go first and the arc paints over their
+ * tails, which keeps the arc unbroken no matter how loud a band is. */
 static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
 {
-    const uint16_t wave_color = rgb(25, 211, 255);
+    const uint16_t arc_color = rgb(25, 211, 255);
     float previous_x = 0.0f;
     float previous_y = 0.0f;
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         const float angle = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
         const float dir_x = cosf(angle);
         const float dir_y = sinf(angle);
-        const float base_x = APP_RHYTHM_CX + dir_x * APP_RHYTHM_NEEDLE_BASE_R;
-        const float base_y = APP_RHYTHM_CY + dir_y * APP_RHYTHM_NEEDLE_BASE_R;
+        const float base_x = APP_RHYTHM_CX + dir_x * APP_RHYTHM_BOWL_R;
+        const float base_y = APP_RHYTHM_CY + dir_y * APP_RHYTHM_BOWL_R;
         const float tip_x = APP_RHYTHM_CX + dir_x * model->radius[i];
         const float tip_y = APP_RHYTHM_CY + dir_y * model->radius[i];
         draw_capsule(clip, base_x, base_y, tip_x, tip_y, APP_RHYTHM_NEEDLE_HALF_W,
                      needle_color(model->amp[i]));
         if (i > 0) {
-            draw_capsule(clip, previous_x, previous_y, tip_x, tip_y,
-                         APP_RHYTHM_WAVE_HALF_W, wave_color);
+            draw_capsule(clip, previous_x, previous_y, base_x, base_y,
+                         APP_RHYTHM_ARC_HALF_W, arc_color);
         }
-        previous_x = tip_x;
-        previous_y = tip_y;
+        previous_x = base_x;
+        previous_y = base_y;
     }
 }
 
@@ -321,8 +325,8 @@ static bool rects_touch(gsp_rect_t a, gsp_rect_t b)
     return a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2;
 }
 
-/* Tight bounds of the needle corona, so the dirty rect covers the fan instead of
- * a full-width band. The 60 degree fan is 232 px wide and 53 px tall. */
+/* Tight bounds of the needle fan, so the dirty rect covers it instead of a
+ * full-width band. The 60 degree fan is 205 px wide and 50 px tall. */
 static gsp_rect_t needle_bounds(const app_rhythm_model_t *model)
 {
     float x1 = 1e9f;
@@ -333,7 +337,7 @@ static gsp_rect_t needle_bounds(const app_rhythm_model_t *model)
         const float angle = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
         const float dir_x = cosf(angle);
         const float dir_y = sinf(angle);
-        const float radius[2] = {APP_RHYTHM_NEEDLE_BASE_R, model->radius[i]};
+        const float radius[2] = {APP_RHYTHM_BOWL_R, model->radius[i]};
         for (int k = 0; k < 2; ++k) {
             const float px = APP_RHYTHM_CX + dir_x * radius[k];
             const float py = APP_RHYTHM_CY + dir_y * radius[k];

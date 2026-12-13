@@ -17,17 +17,19 @@ extern "C" {
 #define APP_RHYTHM_FIELD_W 480
 #define APP_RHYTHM_FIELD_H 480
 
-/** Bowl geometry in canvas coordinates (y grows downward). The ball rolls inside
- * the solid circle; the needle corona sits outside the rim so the two never
- * overlap. CY - BOWL_R = 35 above and CY + NEEDLE_MAX_R = 472 below, both inside
- * the 480 px canvas. The fan spans 60 degrees. */
+/** Bowl geometry in canvas coordinates (y grows downward). The rim circle is both
+ * the collision surface and the stationary arc the needles hang from: the ball
+ * rolls inside it and the needles reach from the rim toward the centre, so the
+ * rim itself never moves with the music. CY +/- BOWL_R = 35..445, inside the
+ * 480 px canvas. The fan spans 60 degrees. */
 #define APP_RHYTHM_CX 240.0f
 #define APP_RHYTHM_CY 240.0f
 #define APP_RHYTHM_BOWL_R 205.0f
 #define APP_RHYTHM_BALL_R 16.0f
-#define APP_RHYTHM_NEEDLE_BASE_R 207.0f
-#define APP_RHYTHM_NEEDLE_MIN_R 213.0f
-#define APP_RHYTHM_NEEDLE_MAX_R 232.0f
+/** Needle tail radius is the rim itself; these are the tip radii the tips sweep
+ * between, measured from the centre, so a louder band pulls the tip inward. */
+#define APP_RHYTHM_NEEDLE_REST_R 199.0f
+#define APP_RHYTHM_NEEDLE_PEAK_R 175.0f
 #define APP_RHYTHM_ANGLE_MIN 60.0f
 #define APP_RHYTHM_ANGLE_MAX 120.0f
 
@@ -58,7 +60,7 @@ void app_rhythm_model_init(app_rhythm_model_t *model);
 /** Angle in degrees of one needle, from the right side toward the left. */
 float app_rhythm_needle_angle(int index);
 
-/** Interpolated bowl radius at a screen angle (degrees, y down). */
+/** Interpolated needle tip radius at a screen angle (degrees, y down). */
 float app_rhythm_model_radius_at(const app_rhythm_model_t *model, float angle_deg);
 
 /** Applies band energies: gamma, adaptive gain, attack/release, slope limit. */

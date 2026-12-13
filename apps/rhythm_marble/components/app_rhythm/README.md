@@ -1,9 +1,9 @@
 # app_rhythm
 
-Draws the ball field: a 48-needle corona outside the bowl rim plus a ball that
-bounces inside the circle. The field covers the whole 480x480 panel; there is no
-label strip. The model is pure C with no allocation, no locks and no globals; the
-drawing half is a GSP Canvas producer.
+Draws the ball field: a stationary rim arc with 48 needles hanging inward from it
+plus a ball that bounces inside the circle. The field covers the whole 480x480
+panel; there is no label strip. The model is pure C with no allocation, no locks
+and no globals; the drawing half is a GSP Canvas producer.
 
 Public API: `app_rhythm_create()`, `app_rhythm_read()`, `app_rhythm_destroy()`.
 The spectrum arrives as an `app_rhythm_spectrum_fn` callback, so this component
@@ -41,7 +41,7 @@ because every dirty rectangle is canvas-local.
 Per-needle invalidation overflows LVGL's `LV_INV_BUF_SIZE` (32) and degrades every
 frame to a full repaint; with exactly 32 entries nothing merges and the fragmented
 flushes ghost the ring. This component issues two tight rectangles instead: the
-needle corona and the ball, each unioned with its own previous position so a
+needle fan and the ball, each unioned with its own previous position so a
 retracting needle or a moved ball repaints what it vacated. They are merged into
 one when they touch, because every invalidation costs a TE-synced commit.
 
@@ -49,7 +49,8 @@ Measured on device: the presenter commits 34 rows at a time (`drawbuf=34x1`,
 `region_capacity=32640` bytes) at roughly 9-10 ms per commit, so rectangle height,
 not pixel count, sets the frame rate. The current geometry renders 20-25 fps.
 A 160-row full-width band cost five commits and dropped to 19 fps; keeping the fan
-short is what keeps the rate usable.
+short is what keeps the rate usable. The fan is now 205x50 px (it was 232x77 when
+the needles reached outwards).
 
 ## Drawing
 
@@ -57,6 +58,14 @@ Everything is anti-aliased by analytic coverage: `draw_capsule()` blends each pi
 by its distance to the segment, `draw_ball()` anti-aliases both the rim and the
 body edge, and `fill_field()` only pays a square root in the one-pixel band around
 the rim. Hard `put_pixel` writes made every diagonal needle a visible staircase.
+
+The rim arc is a fixed circle: it is drawn as 47 capsules chained through the
+needle tails at a constant `APP_RHYTHM_BOWL_R`, so the chord error is 0.01 px and
+the stroke never depends on the band values. Drawing the needles first and the arc
+last hides their tails and keeps the arc unbroken. An earlier version connected the
+needle *tips* with a polyline, which turned the arc into a moving zigzag: measured
+on the device, the per-column stroke radius now stays within 204.4..205.9 px against
+a 205 px design radius.
 
 ## Model notes
 
@@ -66,9 +75,10 @@ slope limit per frame. Two normalizers were tried and removed: a global gain
 amplified every band to its maximum, and a per-band auto-range collapsed to zero on
 a steady loop.
 
-The ball rolls on the solid rim; the corona lives outside it, so the collision
-surface does not move with the music. Gravity is 900 px/s² with restitution 0.86,
-and the ball sub-steps whenever it would travel more than 0.8 ball radii in one
-tick, so a loud frame cannot tunnel it through the bowl. Loud frames push the ball
-back towards the centre (`APP_RHYTHM_WAVE_KICK`) to keep the motion tied to the
-music.
+The ball rolls on the solid rim and the needles hang inward from that same rim, so
+the collision surface is a fixed circle and never follows the music. Gravity is
+900 px/s² with restitution 0.86, and the ball sub-steps whenever it would travel
+more than 0.8 ball radii in one tick, so a loud frame cannot tunnel it through the
+bowl. Loud frames push the ball back towards the centre (`APP_RHYTHM_WAVE_KICK`) to
+keep the motion tied to the music. The ball is drawn last, so it simply occludes
+the needles and the arc where it passes over them.

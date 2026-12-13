@@ -35,7 +35,7 @@ void app_rhythm_model_init(app_rhythm_model_t *model)
     }
     memset(model, 0, sizeof(*model));
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
-        model->radius[i] = APP_RHYTHM_NEEDLE_MIN_R;
+        model->radius[i] = APP_RHYTHM_NEEDLE_REST_R;
     }
     model->ball_x = APP_RHYTHM_CX;
     model->ball_y = APP_RHYTHM_CY + APP_RHYTHM_BOWL_R - APP_RHYTHM_BALL_R - 70.0f;
@@ -96,8 +96,9 @@ void app_rhythm_model_set_spectrum(app_rhythm_model_t *model,
             next = previous - APP_RHYTHM_SLOPE;
         }
         model->amp[i] = next;
-        model->radius[i] = APP_RHYTHM_NEEDLE_MIN_R +
-                           next * (APP_RHYTHM_NEEDLE_MAX_R - APP_RHYTHM_NEEDLE_MIN_R);
+        /* Amplitude pulls the tip toward the centre; the tail stays on the rim. */
+        model->radius[i] = APP_RHYTHM_NEEDLE_REST_R +
+                           next * (APP_RHYTHM_NEEDLE_PEAK_R - APP_RHYTHM_NEEDLE_REST_R);
         model->energy = next > model->energy ? next : model->energy;
     }
 }
@@ -130,8 +131,9 @@ static void integrate(app_rhythm_model_t *model, float dt)
     model->ball_x += model->ball_vx * dt;
     model->ball_y += model->ball_vy * dt;
 
-    /* The ball rolls on the solid rim; the needle corona lives outside it, so
-     * the collision surface does not move with the music. */
+    /* The ball rolls on the solid rim. The needles now reach inward from that
+     * same rim, but they are decoration only: the collision surface stays a
+     * fixed circle, so the ball never reacts to the music's shape. */
     const float dx = model->ball_x - APP_RHYTHM_CX;
     const float dy = model->ball_y - APP_RHYTHM_CY;
     const float distance = sqrtf(dx * dx + dy * dy);
