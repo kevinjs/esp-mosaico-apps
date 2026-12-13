@@ -16,12 +16,11 @@
 
 static const char *TAG = "app.rhythm";
 
-#define APP_RHYTHM_TICK_MS 20
+#define APP_RHYTHM_TICK_MS 25
 #define APP_RHYTHM_TICK_S (APP_RHYTHM_TICK_MS / 1000.0f)
 #define APP_RHYTHM_DEG_PER_RAD 0.0174532925f
-/* Capsule half-width for a needle and for the rim arc, plus the margin the
- * dirty rectangle adds so coverage tails are never clipped. */
-#define APP_RHYTHM_NEEDLE_HALF_W 1.6f
+/* Half width of the rim arc stroke. The needle's own half width is shared with
+ * the model, which widens the contact distance by it. */
 #define APP_RHYTHM_ARC_HALF_W 1.6f
 #define APP_RHYTHM_RECT_MARGIN 4.0f
 #define APP_RHYTHM_BALL_RIM_W 3.5f
@@ -36,11 +35,18 @@ struct app_rhythm {
     app_rhythm_spectrum_fn spectrum;
     void *spectrum_ctx;
     app_rhythm_model_t model;
+    /* Frozen copy of the model for the draw callback. The renderer may run the
+     * callback after the tick that requested the repaint, and drawing live state
+     * then paints outside the dirty rectangle that was just registered, leaving a
+     * shard of the ball behind. */
+    app_rhythm_model_t draw;
     void *timer;
     gsp_rect_t needle_rect;
     gsp_rect_t ball_rect;
+    gsp_rect_t pending_rect;
     bool needle_rect_valid;
     bool ball_rect_valid;
+    bool pending_valid;
     float radius_cache[APP_RHYTHM_BANDS];
     uint32_t bands;
     int64_t last_tick_us;
@@ -285,8 +291,8 @@ static void canvas_draw(const esp_gsp_canvas_surface_t *surface, void *user_ctx)
         .height = surface->height,
     };
     fill_field(&clip);
-    draw_bowl(&clip, &state->model);
-    draw_ball(&clip, state->model.ball_x, state->model.ball_y);
+    draw_bowl(&clip, &state->draw);
+    draw_ball(&clip, state->draw.ball_x, state->draw.ball_y);
 }
 
 /* Canvas-local rectangle from float edges, clamped to the field and guaranteed
@@ -362,7 +368,13 @@ static void invalidate(struct app_rhythm *state, gsp_rect_t rect)
     const esp_gsp_err_t err =
         esp_gsp_canvas_invalidate_dirty(state->ui, GSP_RHYTHM_BIND_FIELD, rect);
     if (err != ESP_GSP_OK) {
+        /* A refused request leaves the previous frame on screen until that area is
+         * dirtied again, which shows up as a shard of the ball's orange rim stuck
+         * to the arc. Keep the area and fold it into the next tick. */
         state->last_error = err;
+        state->pending_rect =
+            state->pending_valid ? rect_union(state->pending_rect, rect) : rect;
+        state->pending_valid = true;
     }
     ++state->bands;
 }
@@ -389,6 +401,7 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
     };
     app_rhythm_model_set_spectrum(&state->model, &spectrum);
     app_rhythm_model_step(&state->model, dt);
+    memcpy(&state->draw, &state->model, sizeof(state->draw));
 
     bool needles_moved = false;
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
@@ -406,6 +419,12 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
         needle = state->needle_rect_valid ? rect_union(state->needle_rect, current) : current;
         state->needle_rect = current;
         state->needle_rect_valid = true;
+    }
+    if (state->pending_valid) {
+        /* A present the renderer refused last time; it still needs one. */
+        needle = rect_union(needle, state->pending_rect);
+        needles_moved = true;
+        state->pending_valid = false;
     }
     const gsp_rect_t ball = ball_bounds(state->model.ball_x, state->model.ball_y);
     const gsp_rect_t ball_union =
@@ -451,6 +470,7 @@ esp_gsp_err_t app_rhythm_create(esp_gsp_handle_t ui, app_rhythm_spectrum_fn spec
     state->spectrum = spectrum;
     state->spectrum_ctx = spectrum_ctx;
     app_rhythm_model_init(&state->model);
+    memcpy(&state->draw, &state->model, sizeof(state->draw));
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         state->radius_cache[i] = state->model.radius[i];
     }

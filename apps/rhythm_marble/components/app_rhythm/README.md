@@ -25,10 +25,13 @@ because every dirty rectangle is canvas-local.
 ## Threading and ownership
 
 - `app_rhythm_create()` must run on the application task after GSP started.
-- The 20 ms tick is a GSP timer, so it runs in render-task context; Canvas
+- The 25 ms tick is a GSP timer, so it runs in render-task context; Canvas
   invalidation from there is legal.
 - The draw callback runs in render-task context and must not block or call a
-  GSP API that changes state. It reads only the model snapshot.
+  GSP API that changes state. It reads `state->draw`, a copy the tick makes right
+  after the physics step and before the dirty rectangles are computed, never the
+  live model: the renderer may run the callback after the next tick, and drawing
+  live state then paints outside the rectangle that was just registered.
 - `app_rhythm_read()` may be called from any task for diagnostics. Values are
   copied field by field, so a concurrent frame can tear a float; use it for logs,
   not for control decisions.
@@ -49,19 +52,33 @@ The two are merged into one present whenever the union wastes less than
 costs ~9 ms whatever its area, while drawing costs ~0.5 us per pixel. The ball
 rides the tips most of the time, so the waste is usually small.
 
-Measured on device (20 ms tick, 480x480 CO5300):
+A refused invalidation is not dropped. `esp_gsp_canvas_invalidate_dirty()` can
+return non-`ESP_GSP_OK` when the renderer's queue is full, and the previous frame
+then stays on screen until that area is dirtied again, which showed up as a shard
+of the ball's orange rim stuck to the surface until the ball came back. The
+refused rectangle is unioned into a pending rectangle and folded into the next
+tick's fan invalidation, so the area is always repainted once more.
+
+Measured on device (25 ms tick, 480x480 CO5300):
 
 | Work | Cost |
 | --- | --- |
 | Draw the 216x57 fan | 4.1 ms |
 | Draw the 44x39 ball | 1.3 ms |
 | One present | ~9 ms, independent of area |
-| Frame with the fan + ball dirty | ~24 ms, 41 fps |
+| Frame while the ball rides the tips (one merged present) | ~24 ms, 41 fps |
+| Frame while the ball is mid-field (two presents) | ~30 ms, 33 fps |
+
+The ball now leaves the fan on a loud beat, so on most frames the two rectangles
+are far apart, the waste exceeds the threshold, and they go out as two presents:
+that is the 33 fps row. Raising `APP_RHYTHM_MERGE_WASTE_PX` past the area of a
+whole-field union would trade the second present for a full-frame transfer, which
+costs more than it saves at this panel's bandwidth.
 
 Frame rate is set by the present path, not by the dirty area: shrinking the crown
 from a 232x77 fan to 205x50 and going from five presents per frame to two moved the
 number only from 19 to 20 fps as long as TE sync was on. See the app README for the
-TE measurement that unlocked the current 41 fps.
+TE measurement that unlocked the current frame budget.
 
 
 ## Drawing
@@ -89,7 +106,7 @@ a steady loop.
 
 The ball rolls on the rim outside the fan and on the needle tips inside it. The
 tips are the only moving wall, and the same `radius[]` array feeds the drawing and
-the collision, so what you see is literally what the ball hits. Three details make
+the collision, so what you see is literally what the ball hits. Four details make
 the contact behave:
 
 - the reflection normal is the **segment's** normal, not the radial one, which is
@@ -97,12 +114,33 @@ the contact behave:
 - a segment is 4.6 px and the ball is 16 px, so the ball covers about seven of
   them and only the nearest may supply the normal, or it reflects off a
   neighbour's slope and appears to pass through;
+- the contact distance is `APP_RHYTHM_BALL_R + APP_RHYTHM_NEEDLE_HALF_W`, not the
+  bare ball radius, so the ball rests on the drawn end of the needle. With the
+  bare radius it stopped 1.6 px inside the capsule and read as bouncing before
+  touching, most visibly on the short quiet needles on the left of the arc;
 - the ball is pushed back out unconditionally, because the surface also moves by
   itself and can swallow the ball between two frames. The rim stays as a
   non-reflecting backstop so a collapsing valley cannot leak the ball out.
 
-Physics sub-steps are capped at 4 px of travel so a 900 px/s ball cannot skip a
-single loud tip. Gravity is 900 px/s² with restitution 0.92, and every contact
-restores at least 180 px/s: restitution always takes energy back, and without the
-floor the ball settles into one groove and the music stops moving it. The ball is
-drawn last, so it simply occludes whatever passes under it.
+The polyline gate also runs past the fan, `APP_RHYTHM_FAN_MARGIN_DEG` (6°) on each
+side, because a 16 px ball touches the end needles while its centre is still
+outside the fan; with the strict 60..120° gate the ball could sit on the rim
+overlapping them and then jump when it crossed the boundary.
+
+Physics sub-steps are capped at 4 px of travel so a fast ball cannot skip a single
+loud tip. Gravity is 220 px/s² with restitution 0.96, and speed is capped at
+280 px/s. Energy comes from exactly two places, and neither is constant:
+
+- the band under the contact point, through `APP_RHYTHM_BOUNCE_KICK` (130 px/s)
+  scaled by that band's amplitude, so a quiet needle barely moves the ball and a
+  loud one throws it. An earlier constant per-contact impulse (`BOUNCE_BASE`)
+  accumulated over the several contacts a second the bowl sees and left the ball
+  orbiting the rim, which read as the ball twitching instead of flying;
+- the wall's own inward speed: the largest amplitude step of the frame times the
+  tip travel, divided by `dt`, capped at 120 px/s. A beat that yanks the tips in
+  hands that speed to the ball.
+
+There is no minimum speed floor on contact. Restitution alone returns less than
+gravity put in, so without the kick the ball settles into one groove; with the
+kick it leaves at a speed the music chose, and a floor of 180 px/s mostly made it
+too fast. The ball is drawn last, so it simply occludes whatever passes under it.

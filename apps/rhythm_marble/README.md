@@ -31,7 +31,7 @@ and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`
 
 | Component | Responsibility |
 | --- | --- |
-| `app_rhythm` | Portable ball/wave model plus the Canvas draw callback and the 20 ms tick |
+| `app_rhythm` | Portable ball/wave model plus the Canvas draw callback and the 25 ms tick |
 | `app_audio` | I2S/codec output, the PCM ring, the synth producer and the 512-point FFT |
 | `app_display` | BSP panel, touch and the GSP present target |
 | `app_config` | Device-side shared configuration reads |
@@ -50,9 +50,12 @@ and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`
    `Ttx=24562 us` against `Tf=16764 us`, i.e. 147% of a panel period, so the
    engine logs "no safe full-frame window" and the field runs at 20 fps. With the
    TE wait off, the two dirty tiles go out as partial writes and the same code
-   renders 41 fps (24 ms per frame: 5.4 ms drawing, ~18 ms presenting). Six
-   sampled frames showed no tear, and 24.5 ms of transfer cannot be protected by
-   vsync anyway. `components/app_display/app_display.c` carries that decision.
+   renders 41 fps (24 ms per frame: 5.4 ms drawing, ~18 ms presenting) whenever the
+   two rectangles merge. Because a loud beat now throws the ball clear of the fan,
+   the two rectangles rarely merge, two presents cost ~30 ms and the field measures
+   33 fps; that is the present budget, not the physics. Six sampled frames showed
+   no tear, and 24.5 ms of transfer cannot be protected by vsync anyway.
+   `components/app_display/app_display.c` carries that decision.
 2. **Spectrum sampling sits immediately before the DMA write.** Sampling at the
    decoder/synth exit looks ahead by however much the ring holds (here up to
    ~2 s). `app_audio.c` pushes the block to the FFT queue in `feed_task`, right
@@ -63,6 +66,17 @@ and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`
    and the ring looks frozen. `app_audio_fft.c` scales by `4/(N*32768)` (full
    scale plus the Hann coherent gain); a real spectrum then reads 0.2-0.9 with
    visible motion per beat.
+4. **The draw callback must not read live state, and a refused invalidation must
+   not be dropped.** Both produced the same symptom: an orange shard of the ball's
+   rim left on the surface until the ball touched that spot again. The tick steps
+   the model and only then computes dirty rectangles, but the renderer may run the
+   callback after the following tick, so drawing `state->model` painted the ball
+   outside the rectangle that had just been registered; the tick now copies the
+   model into `state->draw` and the callback reads only that. Separately,
+   `esp_gsp_canvas_invalidate_dirty()` can refuse a rectangle when the queue is
+   full, and the old frame then stays up until something else dirties the area; a
+   refused rectangle is now carried in `state->pending_rect` and folded into the
+   next tick.
 
 Audio memory follows the same rule set: the PCM ring lives in PSRAM, only the
 staging block handed to the codec is internal RAM (I2S DMA cannot read PSRAM),
@@ -90,7 +104,7 @@ UART0 console pins at 115200 baud. Separate build directories keep each generate
 Application components:
 
 - `components/app_config`: device-side shared configuration reads from Vibe Mode.
-- `components/app_rhythm`: portable ball/wave model, Canvas draw callback and the 20 ms tick.
+- `components/app_rhythm`: portable ball/wave model, Canvas draw callback and the 25 ms tick.
 - `components/app_audio`: codec output, the PCM ring, the synth producer and the FFT.
 - `components/app_display`: BSP-to-GSP display and optional touch policy.
 - `main`: device startup and dependency composition only.

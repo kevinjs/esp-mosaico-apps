@@ -32,8 +32,16 @@ extern "C" {
  * the polyline through them, so the waveform decides the bounce direction. */
 #define APP_RHYTHM_NEEDLE_REST_R 199.0f
 #define APP_RHYTHM_NEEDLE_PEAK_R 175.0f
+/** Half width of the drawn needle capsule. The renderer draws it and the model
+ * adds it to the ball radius, so the ball stops on the needle's visible end
+ * instead of stopping one half-width short of it. */
+#define APP_RHYTHM_NEEDLE_HALF_W 1.6f
 #define APP_RHYTHM_ANGLE_MIN 60.0f
 #define APP_RHYTHM_ANGLE_MAX 120.0f
+/** Degrees the needle surface extends past the fan on each side. A 16 px ball
+ * touches the end needles while its centre is still outside the fan, and the rim
+ * alone would let it sit there overlapping them. */
+#define APP_RHYTHM_FAN_MARGIN_DEG 6.0f
 
 /** Immutable input for one model step: normalized 0..1 band energies. */
 typedef struct {
@@ -48,6 +56,8 @@ typedef struct {
     float amp[APP_RHYTHM_BANDS];    /*!< Smoothed band amplitude, 0..1 */
     float radius[APP_RHYTHM_BANDS]; /*!< Needle tip radius at each band */
     float tip_min;                  /*!< Deepest tip radius, the collision gate */
+    float wall_amp;                 /*!< Largest inward amp step since the last
+                                     *   physics step; drives the wall speed */
     float ball_x;
     float ball_y;
     float ball_vx;
