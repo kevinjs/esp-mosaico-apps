@@ -37,29 +37,6 @@ float app_rhythm_needle_angle(int index)
     return APP_RHYTHM_ANGLE_MIN + step * (float)index;
 }
 
-float app_rhythm_needle_taper(int index)
-{
-    /* Smoothstep from the fan's ends inward: index 0 and BANDS-1 sit on the arc,
-     * the layer reaches its full offset NEEDLE_TAPER needles later. The flat start
-     * matters, because a linear ramp still leaves a visible step for the ball at
-     * the fan's edge. */
-    int edge = index;
-    const int far = APP_RHYTHM_BANDS - 1 - index;
-    if (far < edge) {
-        edge = far;
-    }
-    if (edge >= APP_RHYTHM_NEEDLE_TAPER) {
-        return 1.0f;
-    }
-    const float t = (float)edge / (float)APP_RHYTHM_NEEDLE_TAPER;
-    return t * t * (3.0f - 2.0f * t);
-}
-
-float app_rhythm_needle_base_r(int index)
-{
-    return APP_RHYTHM_BOWL_R - APP_RHYTHM_NEEDLE_GAP * app_rhythm_needle_taper(index);
-}
-
 void app_rhythm_model_init(app_rhythm_model_t *model)
 {
     if (!model) {
@@ -67,9 +44,8 @@ void app_rhythm_model_init(app_rhythm_model_t *model)
     }
     memset(model, 0, sizeof(*model));
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
-        /* A silent band still shows NEEDLE_REST_LEN of stroke on its base. */
-        model->radius[i] = APP_RHYTHM_BOWL_R -
-                           app_rhythm_needle_taper(i) * (APP_RHYTHM_BOWL_R - APP_RHYTHM_NEEDLE_REST_R);
+        /* A silent band still shows NEEDLE_REST_LEN of stroke on the rail. */
+        model->radius[i] = APP_RHYTHM_NEEDLE_REST_R;
     }
     model->tip_min = APP_RHYTHM_NEEDLE_REST_R;
     model->ball_x = APP_RHYTHM_CX;
@@ -135,12 +111,9 @@ void app_rhythm_model_set_spectrum(app_rhythm_model_t *model,
             next = previous - APP_RHYTHM_SLOPE;
         }
         model->amp[i] = next;
-        /* Amplitude pulls the tip toward the centre, and the taper scales the whole
-         * layer offset so the end needles melt back into the arc. */
-        const float taper = app_rhythm_needle_taper(i);
-        model->radius[i] = APP_RHYTHM_BOWL_R -
-                           taper * ((APP_RHYTHM_BOWL_R - APP_RHYTHM_NEEDLE_REST_R) +
-                                    next * (APP_RHYTHM_NEEDLE_REST_R - APP_RHYTHM_NEEDLE_PEAK_R));
+        /* Amplitude pulls the tip toward the centre; the tail stays on the rail. */
+        model->radius[i] = APP_RHYTHM_NEEDLE_REST_R +
+                           next * (APP_RHYTHM_NEEDLE_PEAK_R - APP_RHYTHM_NEEDLE_REST_R);
         if (next - previous > model->wall_amp) {
             model->wall_amp = next - previous;
         }
@@ -216,11 +189,9 @@ static bool collide_needles(app_rhythm_model_t *model, float contact_r, float wa
         const float a = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
         const float dir_x = cosf(a);
         const float dir_y = sinf(a);
-        /* Tail on the floating layer's base, cap at the tip: exactly the capsule
-         * the renderer draws. */
-        const float base_r = app_rhythm_needle_base_r(i);
-        const float x0 = APP_RHYTHM_CX + dir_x * base_r;
-        const float y0 = APP_RHYTHM_CY + dir_y * base_r;
+        /* Tail on the rail, cap at the tip: exactly the capsule the renderer draws. */
+        const float x0 = APP_RHYTHM_CX + dir_x * APP_RHYTHM_NEEDLE_BASE_R;
+        const float y0 = APP_RHYTHM_CY + dir_y * APP_RHYTHM_NEEDLE_BASE_R;
         const float x1 = APP_RHYTHM_CX + dir_x * model->radius[i];
         const float y1 = APP_RHYTHM_CY + dir_y * model->radius[i];
         const float dx = x1 - x0;
@@ -290,10 +261,11 @@ static void integrate(app_rhythm_model_t *model, float dt, float wall_speed)
     float dx = model->ball_x - APP_RHYTHM_CX;
     float dy = model->ball_y - APP_RHYTHM_CY;
     float distance = sqrtf(dx * dx + dy * dy);
-    /* The ball rolls on the inner edge of the arc stroke, and a resting needle's
-     * cap is on the same circle, so the rim limit and the quiet needles agree and
-     * the ball never jumps when it crosses into the fan. */
-    const float limit = APP_RHYTHM_BOWL_R - APP_RHYTHM_BALL_R - APP_RHYTHM_ARC_HALF_W;
+    /* The ball rides the rail, not the rim: the rail's surface and the needle
+     * bases are the same circle, so a ball rolling along it passes the fan's ends
+     * without meeting a wall, and the band between rail and rim stays open. */
+    const float limit =
+        APP_RHYTHM_NEEDLE_BASE_R - APP_RHYTHM_BALL_R - APP_RHYTHM_NEEDLE_HALF_W;
 
     /* The needles are the wall everywhere, not only inside the fan: searching the
      * whole circle keeps the end needles solid from outside, so there is no

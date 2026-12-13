@@ -21,6 +21,9 @@ static const char *TAG = "app.rhythm";
 #define APP_RHYTHM_DEG_PER_RAD 0.0174532925f
 #define APP_RHYTHM_RECT_MARGIN 4.0f
 #define APP_RHYTHM_BALL_RIM_W 3.5f
+/* Segments of the rail ring: 3.75 degrees each, i.e. a 0.1 px chord error at the
+ * rail radius, so it reads as a circle and not as a polygon. */
+#define APP_RHYTHM_RAIL_SEGMENTS 96
 /* Pixels of a merged rectangle that may be repainted for nothing: ~5000 px is
  * ~2 ms of drawing, which is cheaper than the ~9 ms second present it avoids. */
 #define APP_RHYTHM_MERGE_WASTE_PX 5000
@@ -213,28 +216,52 @@ static uint16_t needle_color(float amplitude)
     return rgb((uint8_t)r, (uint8_t)g, (uint8_t)b);
 }
 
-/* The rim arc is a fixed circle and must stay one: every needle hangs above it,
- * so chaining capsules through the rim at a constant radius draws the arc with a
- * 0.01 px chord error. Needles go first and the arc paints over the gap below
- * them, which keeps the arc unbroken no matter how loud a band is. */
+/* The layer's floor: a dim full circle the ball rides on. It is chained like the
+ * rim so the band between the two stays exactly NEEDLE_GAP wide everywhere,
+ * including past the ends of the fan; that band is what makes the comb read as a
+ * layer floating on the arc rather than as teeth cut into it. */
+static void draw_rail(canvas_clip_t *clip)
+{
+    const uint16_t color = rgb(20, 82, 100);
+    const float step = 6.2831853f / (float)APP_RHYTHM_RAIL_SEGMENTS;
+    const float step_c = cosf(step);
+    const float step_s = sinf(step);
+    float vx = APP_RHYTHM_NEEDLE_BASE_R;
+    float vy = 0.0f;
+    for (int i = 0; i < APP_RHYTHM_RAIL_SEGMENTS; ++i) {
+        const float next_x = vx * step_c - vy * step_s;
+        const float next_y = vx * step_s + vy * step_c;
+        draw_capsule(clip, APP_RHYTHM_CX + vx, APP_RHYTHM_CY + vy,
+                     APP_RHYTHM_CX + next_x, APP_RHYTHM_CY + next_y,
+                     APP_RHYTHM_NEEDLE_HALF_W, color);
+        vx = next_x;
+        vy = next_y;
+    }
+}
+
+/* The rim arc is a fixed circle and must stay one, and the rail inside it is the
+ * same shape at NEEDLE_GAP. Needles go last so their bases merge into the rail. */
 static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
 {
     const uint16_t arc_color = rgb(25, 211, 255);
-    float previous_x = 0.0f;
-    float previous_y = 0.0f;
+    draw_rail(clip);
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         const float angle = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
         const float dir_x = cosf(angle);
         const float dir_y = sinf(angle);
-        const float base_r = app_rhythm_needle_base_r(i);
-        const float base_x = APP_RHYTHM_CX + dir_x * base_r;
-        const float base_y = APP_RHYTHM_CY + dir_y * base_r;
+        const float base_x = APP_RHYTHM_CX + dir_x * APP_RHYTHM_NEEDLE_BASE_R;
+        const float base_y = APP_RHYTHM_CY + dir_y * APP_RHYTHM_NEEDLE_BASE_R;
         const float tip_x = APP_RHYTHM_CX + dir_x * model->radius[i];
         const float tip_y = APP_RHYTHM_CY + dir_y * model->radius[i];
         draw_capsule(clip, base_x, base_y, tip_x, tip_y, APP_RHYTHM_NEEDLE_HALF_W,
                      needle_color(model->amp[i]));
-        const float arc_x = APP_RHYTHM_CX + dir_x * APP_RHYTHM_BOWL_R;
-        const float arc_y = APP_RHYTHM_CY + dir_y * APP_RHYTHM_BOWL_R;
+    }
+    float previous_x = 0.0f;
+    float previous_y = 0.0f;
+    for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
+        const float angle = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
+        const float arc_x = APP_RHYTHM_CX + cosf(angle) * APP_RHYTHM_BOWL_R;
+        const float arc_y = APP_RHYTHM_CY + sinf(angle) * APP_RHYTHM_BOWL_R;
         if (i > 0) {
             draw_capsule(clip, previous_x, previous_y, arc_x, arc_y,
                          APP_RHYTHM_ARC_HALF_W, arc_color);

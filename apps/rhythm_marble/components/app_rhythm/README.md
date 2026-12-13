@@ -96,13 +96,14 @@ by its distance to the segment, `draw_ball()` anti-aliases both the rim and the
 body edge, and `fill_field()` only pays a square root in the one-pixel band around
 the rim. Hard `put_pixel` writes made every diagonal needle a visible staircase.
 
-The rim arc is a fixed circle: it is drawn as 47 capsules chained through the
-needle tails at a constant `APP_RHYTHM_BOWL_R`, so the chord error is 0.01 px and
-the stroke never depends on the band values. Drawing the needles first and the arc
-last hides their tails and keeps the arc unbroken. An earlier version connected the
-needle *tips* with a polyline, which turned the arc into a moving zigzag: measured
-on the device, the per-column stroke radius now stays within 204.4..205.9 px against
-a 205 px design radius.
+The rim arc is a fixed circle: it is drawn as 47 capsules chained at a constant
+`APP_RHYTHM_BOWL_R`, so the chord error is 0.01 px and the stroke never depends on
+the band values. The rail inside it is chained the same way but around the whole
+circle, 96 segments of 3.75 degrees, which keeps its 0.1 px chord error under the
+stroke's own anti-aliasing. An earlier version connected the needle *tips* with a
+polyline, which turned the arc into a moving zigzag: measured on the device, the
+per-column stroke radius now stays within 204.4..205.9 px against a 205 px design
+radius.
 
 ## Model notes
 
@@ -132,21 +133,26 @@ what you see is literally what the ball hits. Four details make the contact beha
   bare ball radius, so the ball rests on the drawn end of the needle instead of
   1.6 px inside the capsule, which read as bouncing before touching.
 
-The needle layer floats above the arc instead of being cut into it: tails sit
-`APP_RHYTHM_NEEDLE_GAP` (7 px) inside the rim and every needle keeps
-`APP_RHYTHM_NEEDLE_REST_LEN` (3 px) of stroke, so even a silent band is a short
-mark with a dark band under it, and the ball that lands there rests on that layer
-rather than on the arc. The layer, not the arc, is then the ball's surface in the
-fan, which is why the gap stays visible around the ball.
+The needle layer floats above the rim on a second, dimmer ring: a rail at
+`APP_RHYTHM_NEEDLE_BASE_R` (`BOWL_R - NEEDLE_GAP`, 7 px inside the rim) drawn all
+the way round, with every needle keeping `NEEDLE_REST_LEN` (3 px) of stroke above
+it. The ball rides the **rail**, not the rim, so the band between the two rings is
+continuous across the whole circle and the comb plus the ball it carries read as one
+layer resting on the arc.
 
-That offset is tapered over `APP_RHYTHM_NEEDLE_TAPER` (6) needles at each end with
-a smoothstep, so the outermost needles melt back into the arc. Without the taper
-the end needles stand as radial walls a couple of degrees outside the fan, and a
-ball rolling along the arc rattles against their sides — a run of small bounces in
-a place with no ink under it, taken for an irregular outer boundary. The flat start
-of the smoothstep is what makes the ball settle onto the layer without a step. The
-needle search itself runs over the whole circle rather than a 60..120° gate, because
-the taper already makes the boundary harmless.
+The rail is not decoration, it is what keeps the fan enterable. If the ball rode
+the rim instead while the layer stayed inside it, the layer's two end needles would
+be radial walls: the ball's centre at the rim limit is 10.6 px radially inside a
+needle base 198 px out, so from 4.5 degrees away the two are already closer than
+`BALL_R + NEEDLE_HALF_W`. The ball could never roll into the fan, and a taper that
+blended the ends back into the arc (the earlier attempt) closed the band into a
+pocket, which is exactly what it looked like on the device. Riding the rail puts the
+ball's centre on the same circle as the needle bases, so the ends need no throat at
+all.
+
+The rail and the needle bases share `APP_RHYTHM_NEEDLE_HALF_W`, so their surfaces
+are literally the same circle and the ball passes the fan's ends without a step.
+The rail's inner surface is at 196.4 and the ball's edge rests exactly there.
 
 The ball is pushed back out unconditionally, because the surface also moves by
 itself and can swallow the ball between two frames. The rim stays as a

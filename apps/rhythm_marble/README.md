@@ -25,9 +25,10 @@ producer, so it needs a host drawing target before simulation is meaningful.
 A stationary rim arc carries 48 needles that reach inward toward the centre as the
 music plays, and the ball bounces on those needles themselves: the wall is the
 capsule the renderer draws, so the surface moves and the bounce direction is not
-predictable from the song. The needles float a few pixels above the arc and melt
-back into it at the ends of the fan, so the comb reads as a layer resting on the
-rim rather than as teeth cut into it. The field fills
+predictable from the song. The needles stand on a dimmer rail ring set 7 px inside
+the arc, and the ball rides that rail too, so the band between the two rings runs
+the whole way round and the comb reads as a layer resting on the rim rather than as
+teeth cut into it. The field fills
 the whole 480x480 panel: there is no label strip, no score and no player chrome.
 Audio comes from a built-in 120 BPM synth, so the app makes sound with no assets
 and no network; an A2DP sink producer can be added behind `app_audio_spectrum()`.

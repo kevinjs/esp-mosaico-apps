@@ -27,28 +27,23 @@ extern "C" {
 #define APP_RHYTHM_BOWL_R 205.0f
 #define APP_RHYTHM_BALL_R 16.0f
 /** The needle layer floats above the arc. Tails sit `NEEDLE_GAP` inside the rim
- * stroke and every needle keeps `NEEDLE_REST_LEN` of visible length, so even a
- * silent band is drawn as a short stroke with a dark band under it: the comb and
- * the ball it carries read as one layer resting on the arc rather than as teeth
- * cut into it. */
+ * stroke on a rail ring drawn all the way round, and every needle keeps
+ * `NEEDLE_REST_LEN` of visible length, so the comb and the ball it carries are one
+ * layer resting on the rim instead of teeth cut into it. The ball rides the rail,
+ * not the rim: without that the layer's ends would be radial walls and a ball
+ * rolling along the arc could never get into the fan. */
 #define APP_RHYTHM_NEEDLE_GAP 7.0f
 #define APP_RHYTHM_NEEDLE_REST_LEN 3.0f
-/** Tip radius of a fully lit band at the middle of the fan. */
+/** Tip radius of a fully lit band. */
 #define APP_RHYTHM_NEEDLE_PEAK_R 175.0f
-/** Tip radius at rest in the middle of the fan: the base the tips start from. */
-#define APP_RHYTHM_NEEDLE_REST_R \
-    (APP_RHYTHM_BOWL_R - APP_RHYTHM_NEEDLE_GAP - APP_RHYTHM_NEEDLE_REST_LEN)
-/** Needles at each end of the fan blend back into the arc across this many
- * needles. Without the taper the end needles stand as radial walls a few degrees
- * outside the fan, and a ball rolling along the arc rattles against their sides in
- * a spot where nothing is drawn under it. */
-#define APP_RHYTHM_NEEDLE_TAPER 6
-/** Half width of the drawn needle capsule. The renderer draws it and the model
- * adds it to the ball radius, so the ball stops on the needle's visible end
- * instead of stopping one half-width short of it. */
+/** The rail the needles stand on, drawn as a dim full circle inside the rim. */
+#define APP_RHYTHM_NEEDLE_BASE_R (APP_RHYTHM_BOWL_R - APP_RHYTHM_NEEDLE_GAP)
+/** Tip radius of a band at rest. */
+#define APP_RHYTHM_NEEDLE_REST_R (APP_RHYTHM_NEEDLE_BASE_R - APP_RHYTHM_NEEDLE_REST_LEN)
+/** Half width of the drawn needle capsule, shared with the rail so the rail's
+ * surface and the needle bases are the same circle. */
 #define APP_RHYTHM_NEEDLE_HALF_W 1.6f
-/** Half width of the rim arc stroke. The ball rolls on its inner edge, so the
- * rim limit has to subtract it or the ball sinks 1.6 px into the arc. */
+/** Half width of the rim arc stroke. */
 #define APP_RHYTHM_ARC_HALF_W 1.6f
 #define APP_RHYTHM_ANGLE_MIN 60.0f
 #define APP_RHYTHM_ANGLE_MAX 120.0f
@@ -82,14 +77,6 @@ void app_rhythm_model_init(app_rhythm_model_t *model);
 
 /** Angle in degrees of one needle, from the right side toward the left. */
 float app_rhythm_needle_angle(int index);
-
-/** 0..1 blend of one needle into the arc, 1 in the middle of the fan and 0 at
- * its two ends. Both the drawing and the collision scale the layer offset by it. */
-float app_rhythm_needle_taper(int index);
-
-/** Radius of one needle's tail: the rim minus the tapered floating offset. The
- * renderer draws from here and the model collides from here. */
-float app_rhythm_needle_base_r(int index);
 
 /** Interpolated needle tip radius at a screen angle (degrees, y down). */
 float app_rhythm_model_radius_at(const app_rhythm_model_t *model, float angle_deg);
