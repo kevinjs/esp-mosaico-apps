@@ -21,9 +21,6 @@ static const char *TAG = "app.rhythm";
 #define APP_RHYTHM_DEG_PER_RAD 0.0174532925f
 #define APP_RHYTHM_RECT_MARGIN 4.0f
 #define APP_RHYTHM_BALL_RIM_W 3.5f
-/* Segments of a ring: 3.75 degrees each, i.e. a 0.1 px chord error at the rim
- * radius, so a ring reads as a circle and not as a polygon. */
-#define APP_RHYTHM_RING_SEGMENTS 96
 /* Pixels of a merged rectangle that may be repainted for nothing: ~5000 px is
  * ~2 ms of drawing, which is cheaper than the ~9 ms second present it avoids. */
 #define APP_RHYTHM_MERGE_WASTE_PX 5000
@@ -216,33 +213,59 @@ static uint16_t needle_color(float amplitude)
     return rgb((uint8_t)r, (uint8_t)g, (uint8_t)b);
 }
 
-/* A closed ring chained from capsules. Both circles are drawn this way: the rim is
- * the play area's boundary and the rail is the layer the ball and the comb sit on,
- * and drawing them from the same code keeps the band between them a constant
- * NEEDLE_GAP wide. */
+/* A ring with analytic coverage: one distance per pixel in the band, so the edge is
+ * a true circle and every pixel is blended exactly once. Chaining capsules instead
+ * gave two visible flaws: the 96-gon scalloped the radius by 0.12 px, and the two
+ * capsules meeting at each joint blended the same edge pixel twice, which left a
+ * periodic bright dot every 3.75 degrees. Cheap because the squared-distance test
+ * rejects everything outside the band before the square root.
+ */
 static void draw_ring(canvas_clip_t *clip, float radius, float half_width, uint16_t color)
 {
-    const float step = 6.2831853f / (float)APP_RHYTHM_RING_SEGMENTS;
-    const float step_c = cosf(step);
-    const float step_s = sinf(step);
-    float vx = radius;
-    float vy = 0.0f;
-    for (int i = 0; i < APP_RHYTHM_RING_SEGMENTS; ++i) {
-        const float next_x = vx * step_c - vy * step_s;
-        const float next_y = vx * step_s + vy * step_c;
-        draw_capsule(clip, APP_RHYTHM_CX + vx, APP_RHYTHM_CY + vy,
-                     APP_RHYTHM_CX + next_x, APP_RHYTHM_CY + next_y, half_width, color);
-        vx = next_x;
-        vy = next_y;
+    const float reach = half_width + 0.5f;
+    const float inner_sq = (radius - reach) * (radius - reach);
+    const float outer_sq = (radius + reach) * (radius + reach);
+    int min_x = (int)floorf(APP_RHYTHM_CX - radius - reach);
+    int max_x = (int)ceilf(APP_RHYTHM_CX + radius + reach);
+    int min_y = (int)floorf(APP_RHYTHM_CY - radius - reach);
+    int max_y = (int)ceilf(APP_RHYTHM_CY + radius + reach);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    for (int y = min_y; y <= max_y; ++y) {
+        const float dy = (float)y + 0.5f - APP_RHYTHM_CY;
+        const float dy_sq = dy * dy;
+        for (int x = min_x; x <= max_x; ++x) {
+            const float dx = (float)x + 0.5f - APP_RHYTHM_CX;
+            const float distance_sq = dx * dx + dy_sq;
+            if (distance_sq < inner_sq || distance_sq > outer_sq) {
+                continue;
+            }
+            const float coverage = reach - fabsf(sqrtf(distance_sq) - radius);
+            if (coverage <= 0.0f) {
+                continue;
+            }
+            const uint32_t alpha = coverage >= 1.0f ? 256u : (uint32_t)(coverage * 256.0f);
+            blend_pixel(clip, x, y, color, alpha);
+        }
     }
 }
 
-/* The rim is the only coloured surface and closes the play area; the rail is its
- * dimmer lip, and the needles stand on the rail. The ring goes last so its stroke
- * covers the rail's outer tail where they meet at the fan's ends. */
+/* The rim is the play area's boundary and closes it; the rail is the thicker inner
+ * ring the ball actually bounces off, and the comb stands on it. The band between
+ * them is the layer's gap. */
 static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
 {
-    draw_ring(clip, APP_RHYTHM_NEEDLE_BASE_R, APP_RHYTHM_NEEDLE_HALF_W, rgb(20, 82, 100));
+    draw_ring(clip, APP_RHYTHM_NEEDLE_BASE_R, APP_RHYTHM_RAIL_HALF_W, rgb(34, 168, 200));
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         const float angle = app_rhythm_needle_angle(i) * APP_RHYTHM_DEG_PER_RAD;
         const float dir_x = cosf(angle);
