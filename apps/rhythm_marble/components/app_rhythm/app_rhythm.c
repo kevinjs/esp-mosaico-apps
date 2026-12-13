@@ -18,7 +18,10 @@ static const char *TAG = "app.rhythm";
 
 #define APP_RHYTHM_TICK_MS 20
 #define APP_RHYTHM_TICK_S (APP_RHYTHM_TICK_MS / 1000.0f)
-#define APP_RHYTHM_DEG_PER_RAD 0.0174532925f
+/* Degrees in, radians out. Named after its direction because the model carries its
+ * angles in degrees and previously had a macro of the opposite value under a name
+ * that read the same; see the note in app_rhythm_model.c. */
+#define APP_RHYTHM_DEG_TO_RAD 0.0174532925f
 #define APP_RHYTHM_RECT_MARGIN 4.0f
 #define APP_RHYTHM_BALL_RIM_W 3.5f
 /* Pixels of a merged rectangle that may be repainted for nothing: ~5000 px is
@@ -313,8 +316,8 @@ static void draw_rim_arc(canvas_clip_t *clip, const app_rhythm_model_t *model)
     const float span = APP_RHYTHM_ANGLE_MAX - APP_RHYTHM_ANGLE_MIN;
     const float from = model->arc_deg - span * 0.5f;
     const float to = model->arc_deg + span * 0.5f;
-    const float from_rad = from * APP_RHYTHM_DEG_PER_RAD;
-    const float to_rad = to * APP_RHYTHM_DEG_PER_RAD;
+    const float from_rad = from * APP_RHYTHM_DEG_TO_RAD;
+    const float to_rad = to * APP_RHYTHM_DEG_TO_RAD;
     const float from_x = cosf(from_rad);
     const float from_y = sinf(from_rad);
     const float to_x = cosf(to_rad);
@@ -330,8 +333,8 @@ static void draw_rim_arc(canvas_clip_t *clip, const app_rhythm_model_t *model)
     float box_max_x = APP_RHYTHM_CX - limit;
     float box_min_y = APP_RHYTHM_CY + limit;
     float box_max_y = APP_RHYTHM_CY - limit;
-    const float step_c = cosf(0.5f * APP_RHYTHM_DEG_PER_RAD);
-    const float step_s = sinf(0.5f * APP_RHYTHM_DEG_PER_RAD);
+    const float step_c = cosf(0.5f * APP_RHYTHM_DEG_TO_RAD);
+    const float step_s = sinf(0.5f * APP_RHYTHM_DEG_TO_RAD);
     const int samples = (int)((to - from) * 2.0f) + 1;
     float ux = from_x;
     float uy = from_y;
@@ -473,7 +476,7 @@ static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
 {
     draw_ring(clip, APP_RHYTHM_NEEDLE_BASE_R, APP_RHYTHM_NEEDLE_HALF_W, rgb(20, 82, 100));
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
-        const float angle = app_rhythm_needle_angle(model, i) * APP_RHYTHM_DEG_PER_RAD;
+        const float angle = app_rhythm_needle_angle(model, i) * APP_RHYTHM_DEG_TO_RAD;
         const float dir_x = cosf(angle);
         const float dir_y = sinf(angle);
         const float base_x = APP_RHYTHM_CX + dir_x * APP_RHYTHM_NEEDLE_BASE_R;
@@ -612,7 +615,7 @@ static gsp_rect_t needle_bounds(const app_rhythm_model_t *model)
     float x2 = -1e9f;
     float y2 = -1e9f;
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
-        const float angle = app_rhythm_needle_angle(model, i) * APP_RHYTHM_DEG_PER_RAD;
+        const float angle = app_rhythm_needle_angle(model, i) * APP_RHYTHM_DEG_TO_RAD;
         const float dir_x = cosf(angle);
         const float dir_y = sinf(angle);
         const float radius[2] = {APP_RHYTHM_BOWL_R, model->radius[i]};

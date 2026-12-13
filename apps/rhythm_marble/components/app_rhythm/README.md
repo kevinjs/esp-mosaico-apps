@@ -100,6 +100,13 @@ Measured on device (20 ms tick, 480x480 CO5300):
 | Same, stroke at 30 px | ~25 ms, 39.5 fps |
 | Same, stroke at 36 or 48 px | ~30 ms, 33 fps |
 
+Those frame rates are measured with the fan at the bottom of the panel, and the fan's
+own box is what sets them: a 60 degree sector is 228x42 there but 198x153 when the
+device is held diagonally, so the same build renders 39.5 fps one way up and 33 fps the
+other. The ball's rect is ~40x44 either way, and merging it into the fan's is usually
+free (the waste is zero while the ball is over the fan), so tilting the device moves the
+frame budget far more than the ball does.
+
 Presenting is the one place where pixels cost more than drawing them. With the fan
 and the ball uploaded separately (~17k px a frame) the present path spends about
 1.1 us per pixel, roughly twice the 0.5 us the drawing half pays, so a rectangle a
@@ -269,6 +276,17 @@ sets `flash` to 1 and `app_rhythm_model_step()` fades it to 0 over
 `APP_RHYTHM_FLASH_S` (0.22 s). The renderer turns the live stretch toward white and
 strengthens its glow by `flash`, and nothing else changes — the stroke is not widened,
 because ink past the fan's rectangle is exactly the clipping problem the halo's
-outward reach is bounded to avoid. `bounces` counts the catches for diagnostics.
-Measured on the device: 170 px/s stays 170 px/s, about one catch a second, and the
-flash is on screen about a fifth of the time.
+outward reach is bounded to avoid. `bounces` counts a catch and the rim's own reply
+alike, so it is a contact count, not a score.
+
+A contact has to be answered on the ink the player can see, and until recently it was
+not. The model carries angles in degrees, but the collision multiplied the needle's
+degree angle by `DEG_PER_RAD` (57.3) — the opposite conversion — so every needle's
+direction wrapped to another angle and the ball was pushed by a needle somewhere else
+on the ring: it bounced in mid air outside the arc, before touching anything, and the
+normal changed from contact to contact, which is what made the rule feel arbitrary.
+Both this file and `app_rhythm.c` carried a macro of that name holding opposite values,
+and the collision happened to use the model's. The conversion is now `DEG_TO_RAD` on
+both sides; a contact's angular offset from the fan's centre stays inside the fan's own
+60 degrees, i.e. ±30, which is the check that the surface and the drawing agree.
+

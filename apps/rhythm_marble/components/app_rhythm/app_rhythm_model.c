@@ -20,7 +20,14 @@
 /* How long the live arc stays lit after a catch. Long enough to be seen at 40 fps
  * (nine frames), short enough that two catches in a row read as two. */
 #define APP_RHYTHM_FLASH_S 0.22f
-#define APP_RHYTHM_DEG_PER_RAD 57.2957795f
+/* The model carries every angle in degrees, so the only conversion this file needs
+ * is degrees in, radians out, and it is named after that direction. It used to be
+ * called `DEG_PER_RAD` while holding 57.3, which is the opposite conversion: the
+ * collision path multiplied the needle's degree angle by it, so every needle's
+ * direction wrapped to a pseudo-random angle and the collision surface sat around
+ * the whole circle instead of on the drawn comb. A caller that multiplies a degree
+ * angle by 57.3 is an angle that lands somewhere else entirely. */
+#define APP_RHYTHM_DEG_TO_RAD 0.0174532925f
 
 float app_rhythm_needle_angle(const app_rhythm_model_t *model, int index)
 {
@@ -212,7 +219,7 @@ static bool collide_needles(app_rhythm_model_t *model, float contact_r)
     int best = -1;
 
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
-        const float a = app_rhythm_needle_angle(model, i) * APP_RHYTHM_DEG_PER_RAD;
+        const float a = app_rhythm_needle_angle(model, i) * APP_RHYTHM_DEG_TO_RAD;
         const float dir_x = cosf(a);
         const float dir_y = sinf(a);
         /* Tail on the rail, cap at the tip: exactly the capsule the renderer draws. */
