@@ -107,23 +107,12 @@ static void build_bands(const int16_t *samples)
     ++s_windows;
 }
 
-esp_err_t app_audio_fft_init(void)
+/* Log-spaced bands from 40 Hz to 0.45 fs. The edges are stored as bin indices,
+ * so a source that runs at 44.1 kHz needs its own table: reusing the 48 kHz one
+ * shifts every band by 8% and clips the top of the spectrum. */
+static void build_band_table(int sample_rate)
 {
-    if (s_initialized) {
-        return ESP_OK;
-    }
     const int count = APP_AUDIO_FFT_SIZE;
-    for (int i = 0; i < count / 2; ++i) {
-        const float angle = 2.0f * FFT_PI * (float)i / (float)count;
-        s_twiddle_re[i] = cosf(angle);
-        s_twiddle_im[i] = -sinf(angle);
-    }
-    for (int i = 0; i < count; ++i) {
-        const float position = 2.0f * FFT_PI * (float)i / (float)(count - 1);
-        s_window[i] = 0.5f - 0.5f * cosf(position);
-    }
-    /* Log-spaced bands from 40 Hz to 0.45 fs. */
-    const int sample_rate = 48000;
     const float bin_hz = (float)sample_rate / (float)count;
     const float low_hz = 40.0f;
     const float high_hz = 0.45f * (float)sample_rate;
@@ -139,6 +128,33 @@ esp_err_t app_audio_fft_init(void)
         s_band_high[band] = high;
         edge = next;
     }
+}
+
+void app_audio_fft_set_rate(int sample_rate)
+{
+    if (!s_initialized || sample_rate < 8000 || sample_rate > 96000) {
+        return;
+    }
+    build_band_table(sample_rate);
+}
+
+esp_err_t app_audio_fft_init(void)
+{
+    if (s_initialized) {
+        return ESP_OK;
+    }
+    const int count = APP_AUDIO_FFT_SIZE;
+    for (int i = 0; i < count / 2; ++i) {
+        const float angle = 2.0f * FFT_PI * (float)i / (float)count;
+        s_twiddle_re[i] = cosf(angle);
+        s_twiddle_im[i] = -sinf(angle);
+    }
+    for (int i = 0; i < count; ++i) {
+        const float position = 2.0f * FFT_PI * (float)i / (float)(count - 1);
+        s_window[i] = 0.5f - 0.5f * cosf(position);
+    }
+    /* Matches the rate the codec is opened at by app_audio_start(). */
+    build_band_table(48000);
     s_queue = xStreamBufferCreate(FFT_QUEUE_BYTES, APP_AUDIO_FFT_SIZE * 2);
     if (!s_queue) {
         return ESP_ERR_NO_MEM;

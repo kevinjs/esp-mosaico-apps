@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "app_rhythm.h"
+#include "app_rhythm_text.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -11,8 +12,11 @@
  * This app ships a single scene, which makes the mapping unambiguous. */
 #define GSP_BUNDLE_ENABLE_RAW_IDS
 #include "bundle_gsp.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "app.rhythm";
 
@@ -37,6 +41,133 @@ static const char *TAG = "app.rhythm";
  * and it only decides when the next repaint is worth asking for. */
 #define APP_RHYTHM_ARC_REDRAW_DEG 0.1f
 
+/* Two pages. The first is the game: the bowl, the ball, and the comb. The second
+ * is the player, brought in by a horizontal swipe, laid out like the fleet game
+ * page: one ring around the panel, a play/pause button in the middle, and a ring
+ * of rhythm bars around it that follow the spectrum.
+ *
+ * Both pages draw the same outer ring on the bowl rim, so turning the page leaves
+ * it in place; the player paints its progress arc over that ring and the comb and
+ * rim arc belong to the game alone. A full repaint at this present rate costs a
+ * fifth of a second, which would read as a freeze between two pages that are
+ * otherwise identical.
+ *
+ * The bars are the only thing that changes every frame on the player page. A
+ * frame costs ~9 ms per presented clip plus ~0.33 us per drawn pixel, so
+ * repainting a whole half of the bar ring each tick (140x272 px, split into
+ * three buffer-sized clips) cost ~40-50 ms per frame and held the whole page
+ * — including the progress arc, which only needs a ~360 px clip — at ~20 fps
+ * with uneven frame pacing. The bars are therefore split into six narrow
+ * groups, one group refreshed per tick: every frame is just one small bar
+ * clip plus the arc head clip, which brings the page to the ~45 fps the game
+ * page already runs at, and the arc advances in even ~0.09 px steps. */
+/* Player page geometry follows the fleet music page: a 4 px bar ring wraps only
+ * the central cover disc, a thin 4 px progress arc runs on the panel rim, and the
+ * skip buttons sit in the gap between them. The play/pause glyph is a translucent
+ * dark disc over the cover, so it reads the same at rest as while lit. */
+#define APP_RHYTHM_PLAY_R 31.0f
+#define APP_RHYTHM_PLAY_HIT 56.0f
+#define APP_RHYTHM_COVER_R 90.0f
+#define APP_RHYTHM_STICKS 32
+/* The bar ring wraps only the play button: it starts just outside the disc and
+ * its longest bars stop well short of the outer progress ring. */
+#define APP_RHYTHM_STICK_BASE_R 97.0f
+#define APP_RHYTHM_STICK_MIN_LEN 5.0f
+#define APP_RHYTHM_STICK_MAX_LEN 40.0f
+#define APP_RHYTHM_STICK_HALF_W 2.0f
+#define APP_RHYTHM_STICK_REACH (APP_RHYTHM_STICK_BASE_R + APP_RHYTHM_STICK_MAX_LEN)
+/* Six consecutive-bar groups; each group's bounding box stays under the
+ * 16320 px single-clip limit so one group is one present (see the note above). */
+#define APP_RHYTHM_STICK_GROUPS 6
+/* One tick of bar growth (the model's 0.12/frame slope over the 5..48 px span):
+ * the dirty box keeps this much headroom so ink drawn by a callback that runs
+ * after the following tick still lands inside it. */
+#define APP_RHYTHM_STICK_GROW_PAD 6.0f
+/* The progress ring is wider than the old 4.4 px stroke and its edge fades
+ * over APP_RHYTHM_PROGRESS_SOFT pixels on each side with a smoothstep profile.
+ * The wider, softer edge hides the sub-pixel steps of the head as it advances
+ * and reads as a steady line instead of a shimmering one; the solid part still
+ * spans the nominal half width, and the 50% contour stays on APP_RHYTHM_BOWL_R. */
+#define APP_RHYTHM_PROGRESS_HALF_W 3.8f
+#define APP_RHYTHM_PROGRESS_SOFT 1.6f
+#define APP_RHYTHM_PROGRESS_HEAD_R 5.8f
+/* Soft colour wash behind the cover disc, tinting the backdrop from a track's
+ * palette the way the fleet page tints its background from the album art. */
+#define APP_RHYTHM_WASH_R 168.0f
+/* Top of the time line ("0:33 / 4:36") under the bar ring. */
+#define APP_RHYTHM_TIME_Y 407.0f
+/* Long title/artist lines scroll horizontally instead of truncating: they run
+ * once per period with a gap and start after a short readable pause. */
+#define APP_RHYTHM_SCROLL_SPEED 26.0f
+#define APP_RHYTHM_SCROLL_GAP 40.0f
+#define APP_RHYTHM_SCROLL_PAUSE_S 1.5f
+#define APP_RHYTHM_STATUS_PX 14
+#define APP_RHYTHM_TITLE_PX 22
+#define APP_RHYTHM_ARTIST_PX 15
+#define APP_RHYTHM_STATUS_MAX_W 200
+#define APP_RHYTHM_TITLE_MAX_W 250
+#define APP_RHYTHM_ARTIST_MAX_W 260
+#define APP_RHYTHM_STATUS_Y 22.0f
+#define APP_RHYTHM_TITLE_Y 48.0f
+#define APP_RHYTHM_ARTIST_Y 385.0f
+/* Ring progress is repainted whenever the fill moves ~0.1 px along the
+ * circumference (2*pi*228 px), which is below one tick of a five minute track,
+ * so the arc advances every frame instead of stepping. */
+#define APP_RHYTHM_PROGRESS_STEP 0.00008f
+/* The progress head runs on the local tick clock; AVRCP position samples only
+ * nudge its rate. A dead band absorbs the phone's one-second quantisation and
+ * latency jitter; the ±3% rate clamp keeps the head moving evenly instead of
+ * stop-and-go. A seek or a track change moves the head at APP_RHYTHM_PROGRESS_SEEK_STEP
+ * per tick instead of jumping: every tick then dirties one small arc slice, so
+ * a new song never needs a fragmented many-rectangle repaint of the whole rim. */
+#define APP_RHYTHM_PROGRESS_DEADBAND_MS 600.0f
+#define APP_RHYTHM_PROGRESS_SEEK_MS 3000.0f
+#define APP_RHYTHM_PROGRESS_SEEK_STEP 0.07f
+#define APP_RHYTHM_PROGRESS_RATE_MAX 0.03f
+#define APP_RHYTHM_PROGRESS_CORRECT_S 10.0f
+/* A progress invalidation can be absorbed while a frame is in flight, so the
+ * arc's dirty rectangles are kept for several ticks and resubmitted like the
+ * ball's. The player page runs slower than the game, so it carries one more
+ * tick than APP_RHYTHM_DAMAGE_FRAMES. */
+#define APP_RHYTHM_PROGRESS_DAMAGE_FRAMES 4
+/* The volume card is inset from the panel edges so its corners stay inside the
+ * round cell; a pull from the top edge opens it. */
+#define APP_RHYTHM_CARD_X0 124.0f
+#define APP_RHYTHM_CARD_X1 356.0f
+#define APP_RHYTHM_CARD_Y0 34.0f
+#define APP_RHYTHM_CARD_Y1 122.0f
+#define APP_RHYTHM_CARD_R 20.0f
+#define APP_RHYTHM_CARD_BAR_X0 174.0f
+#define APP_RHYTHM_CARD_BAR_X1 330.0f
+#define APP_RHYTHM_CARD_BAR_Y 78.0f
+#define APP_RHYTHM_CARD_BAR_HALF_W 7.0f
+#define APP_RHYTHM_CARD_KNOB_R 10.0f
+#define APP_RHYTHM_CARD_BAR_HIT 20.0f
+/* A pull arms near the top edge and only opens the card once the finger has really
+ * travelled downward, so brushing the glass cannot drop a panel over the field. A
+ * swipe has to be long and mostly horizontal, so a scrub cannot turn a page. */
+#define APP_RHYTHM_PULL_ZONE 60.0f
+#define APP_RHYTHM_PULL_TRIGGER 26.0f
+#define APP_RHYTHM_SWIPE_TRIGGER 55.0f
+/* The player is polled five times a second, and a volume set is applied at most
+ * sixteen times a second: a drag delivers a sample per touch frame, and the codec
+ * write behind set_volume has no business running at that rate on this task. */
+#define APP_RHYTHM_MEDIA_POLL_US 200000
+#define APP_RHYTHM_VOLUME_APPLY_US 60000
+/* After a local volume change the phone's echo is stale for a moment; ignoring it
+ * for half a second keeps the knob from jumping back under the finger. */
+#define APP_RHYTHM_VOLUME_ECHO_US 500000
+
+/* Which gesture the finger is currently part of. Set on the first pressed sample
+ * and cleared on release, because the observer reports samples, not transitions. */
+enum app_rhythm_touch {
+    APP_RHYTHM_TOUCH_IDLE = 0,
+    APP_RHYTHM_TOUCH_SWIPE,
+    APP_RHYTHM_TOUCH_PULL,
+    APP_RHYTHM_TOUCH_SLIDER,
+    APP_RHYTHM_TOUCH_BUTTON,
+};
+
 /* The field is a Canvas: the renderer hands back only the dirty rows, so the
  * whole bowl is redrawn per region instead of being tracked as objects. */
 struct app_rhythm {
@@ -59,6 +190,10 @@ struct app_rhythm {
     gsp_rect_t ball_damage[APP_RHYTHM_DAMAGE_FRAMES];
     int damage_next;
     int damage_filled;
+    /* Rolling progress-arc damage, resubmitted for a few ticks so an
+     * invalidation absorbed by an in-flight frame is retried. */
+    gsp_rect_t progress_damage[APP_RHYTHM_PROGRESS_DAMAGE_FRAMES];
+    int progress_damage_next;
     gsp_rect_t pending_rect;
     bool pending_valid;
     float radius_cache[APP_RHYTHM_BANDS];
@@ -71,6 +206,56 @@ struct app_rhythm {
     uint32_t bands;
     int64_t last_tick_us;
     esp_gsp_err_t last_error;
+
+    /* Player page. Only the render task writes these: the tick and the pointer
+     * observer both run there, so plain fields are enough and no lock is needed. */
+    const app_rhythm_player_t *player;
+    app_rhythm_media_t media;
+    int64_t media_poll_us;
+    int64_t volume_us;      /* when the last volume set was applied */
+    float progress;         /* 0..1 fill the line shows */
+    bool progress_synced;   /* progress holds a real baseline, not zero */
+    bool progress_seeking;  /* easing toward a far target, one slice per tick */
+    bool playing_drawn;
+    int8_t btn_lit;         /* transport button under the finger, -1 for none */
+    int8_t btn_lit_drawn;
+    int volume_pending;     /* percent waiting for its codec write, -1 for none */
+    uint8_t volume_drawn;
+    float stick_len[APP_RHYTHM_STICKS]; /* bars currently painted, px */
+    uint8_t stick_group;                /* bar group due on the next tick */
+    bool card_open;
+    bool card_drawn;
+    bool page_player;       /* the page the user swiped to */
+    bool page_drawn;        /* the page on screen */
+    uint32_t cover_track;   /* track id whose palette the cover and wash paint */
+    char time_drawn[24];    /* time line currently painted ("0:00 / 0:00") */
+    rhythm_text_bitmap_t line_status;
+    rhythm_text_bitmap_t line_title;
+    rhythm_text_bitmap_t line_artist;
+    bool title_scrollable;
+    bool artist_scrollable;
+    float title_scroll;
+    float artist_scroll;
+    float title_pause;
+    float artist_pause;
+    int title_offset_drawn;
+    int artist_offset_drawn;
+    /* Album art: the renderer owns the pixels and a tiny lock around the copy
+     * from the cover task at the start and end of a track. */
+    SemaphoreHandle_t cover_lock;
+    uint16_t *cover_pixels;
+    uint32_t cover_id;
+    volatile uint32_t cover_gen;
+    uint32_t cover_gen_seen;
+    char status_shown[24];
+    char title_shown[APP_RHYTHM_TEXT_BYTES];
+    char artist_shown[APP_RHYTHM_TEXT_BYTES];
+    volatile bool shake_pending;
+    bool touch_active;
+    uint8_t touch_mode;
+    float swipe_x0;
+    float swipe_y0;
+    bool swipe_fired;
 };
 
 typedef struct {
@@ -145,31 +330,22 @@ static inline void blend_pixel(canvas_clip_t *clip, int x, int y, uint16_t color
     *pixel = blend565(*pixel, color, alpha);
 }
 
-/* Flat background plus the bowl disc. Only the ~1 px band on the rim takes the
- * square root, so anti-aliasing the circle costs almost nothing. */
+/* Diagonal backdrop shared by both pages, matching the fleet music/selector
+ * panels: near-black top-left to deep indigo bottom-right at 30 degrees. A flat
+ * near-black field made the rings and buttons read as stickers on a debug frame
+ * instead of layers over a lit panel. */
 static void fill_field(canvas_clip_t *clip)
 {
-    const uint16_t outside = rgb(5, 8, 11);
-    const uint16_t inside = rgb(12, 20, 27);
-    const float inner = APP_RHYTHM_BOWL_R - 0.5f;
-    const float outer = APP_RHYTHM_BOWL_R + 0.5f;
-    const int32_t inner_sq = (int32_t)(inner * inner);
-    const int32_t outer_sq = (int32_t)(outer * outer);
     for (uint16_t row = 0; row < clip->height; ++row) {
         uint16_t *line = (uint16_t *)(clip->pixels + (size_t)row * clip->stride);
-        const int32_t dy = (int32_t)(clip->origin_y + row) - (int32_t)APP_RHYTHM_CY;
+        const uint32_t y = (uint32_t)(clip->origin_y + row);
         for (uint16_t column = 0; column < clip->width; ++column) {
-            const int32_t dx = (int32_t)(clip->origin_x + column) - (int32_t)APP_RHYTHM_CX;
-            const int32_t distance_sq = dx * dx + dy * dy;
-            if (distance_sq <= inner_sq) {
-                line[column] = inside;
-            } else if (distance_sq >= outer_sq) {
-                line[column] = outside;
-            } else {
-                const float distance = sqrtf((float)distance_sq);
-                const float coverage = outer - distance;
-                line[column] = blend565(outside, inside, (uint32_t)(coverage * 256.0f));
-            }
+            const uint32_t x = (uint32_t)(clip->origin_x + column);
+            const uint32_t t = ((x * 128u + y * 222u) * 100u) >> 16; /* 0..255 */
+            const uint32_t r = (t * 3u + 128u) >> 8;
+            const uint32_t g = 1u + ((t * 3u + 128u) >> 8);
+            const uint32_t b = 1u + ((t * 5u + 128u) >> 8);
+            line[column] = (uint16_t)((r << 11) | (g << 5) | b);
         }
     }
 }
@@ -235,15 +411,16 @@ static uint16_t needle_color(float amplitude)
  * periodic bright dot every 3.75 degrees. Cheap because the squared-distance test
  * rejects everything outside the band before the square root.
  */
-static void draw_ring(canvas_clip_t *clip, float radius, float half_width, uint16_t color)
+static void draw_ring(canvas_clip_t *clip, float cx, float cy, float radius, float half_width,
+                      uint16_t color)
 {
     const float reach = half_width + 0.5f;
     const float inner_sq = (radius - reach) * (radius - reach);
     const float outer_sq = (radius + reach) * (radius + reach);
-    int min_x = (int)floorf(APP_RHYTHM_CX - radius - reach);
-    int max_x = (int)ceilf(APP_RHYTHM_CX + radius + reach);
-    int min_y = (int)floorf(APP_RHYTHM_CY - radius - reach);
-    int max_y = (int)ceilf(APP_RHYTHM_CY + radius + reach);
+    int min_x = (int)floorf(cx - radius - reach);
+    int max_x = (int)ceilf(cx + radius + reach);
+    int min_y = (int)floorf(cy - radius - reach);
+    int max_y = (int)ceilf(cy + radius + reach);
     if (min_x < clip_left(clip)) {
         min_x = clip_left(clip);
     }
@@ -257,10 +434,10 @@ static void draw_ring(canvas_clip_t *clip, float radius, float half_width, uint1
         max_y = clip_bottom(clip) - 1;
     }
     for (int y = min_y; y <= max_y; ++y) {
-        const float dy = (float)y + 0.5f - APP_RHYTHM_CY;
+        const float dy = (float)y + 0.5f - cy;
         const float dy_sq = dy * dy;
         for (int x = min_x; x <= max_x; ++x) {
-            const float dx = (float)x + 0.5f - APP_RHYTHM_CX;
+            const float dx = (float)x + 0.5f - cx;
             const float distance_sq = dx * dx + dy_sq;
             if (distance_sq < inner_sq || distance_sq > outer_sq) {
                 continue;
@@ -271,6 +448,58 @@ static void draw_ring(canvas_clip_t *clip, float radius, float half_width, uint1
             }
             const uint32_t alpha = coverage >= 1.0f ? 256u : (uint32_t)(coverage * 256.0f);
             blend_pixel(clip, x, y, color, alpha);
+        }
+    }
+}
+
+/* One soft-edged ring with analytic coverage: the same circle as draw_ring, but
+ * the edge fades over +/- `soft` px with a smoothstep profile instead of the
+ * fixed 1 px linear ramp. Used for the player's progress ring so the wider
+ * stroke blends into the backdrop without a hard staircase as it moves. */
+static float soft_step(float x)
+{
+    x = x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
+    return x * x * (3.0f - 2.0f * x);
+}
+
+static void draw_ring_soft(canvas_clip_t *clip, float cx, float cy, float radius,
+                           float half_width, float soft, uint16_t color)
+{
+    const float reach = half_width + soft;
+    const float inner_sq = (radius - reach) * (radius - reach);
+    const float outer_sq = (radius + reach) * (radius + reach);
+    int min_x = (int)floorf(cx - radius - reach - 1.0f);
+    int max_x = (int)ceilf(cx + radius + reach + 1.0f);
+    int min_y = (int)floorf(cy - radius - reach - 1.0f);
+    int max_y = (int)ceilf(cy + radius + reach + 1.0f);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    const float span = 2.0f * soft;
+    for (int y = min_y; y <= max_y; ++y) {
+        const float dy = (float)y + 0.5f - cy;
+        const float dy_sq = dy * dy;
+        for (int x = min_x; x <= max_x; ++x) {
+            const float dx = (float)x + 0.5f - cx;
+            const float distance_sq = dx * dx + dy_sq;
+            if (distance_sq <= inner_sq || distance_sq >= outer_sq) {
+                continue;
+            }
+            const float alpha_f = soft_step((reach - fabsf(sqrtf(distance_sq) - radius)) / span);
+            if (alpha_f <= 0.0f) {
+                continue;
+            }
+            blend_pixel(clip, x, y, color,
+                        alpha_f >= 1.0f ? 256u : (uint32_t)(alpha_f * 256.0f));
         }
     }
 }
@@ -467,14 +696,13 @@ static void draw_rim_arc(canvas_clip_t *clip, const app_rhythm_model_t *model)
     }
 }
 /* What the field has to say with colour is one thing: which stretch of the ring is
- * live. So the rail the comb stands on is drawn at background weight, the rim's full
- * circle is a dim track showing where the reflection arc can travel, and only the
- * fan's own span is drawn bright, wider than the track and glowing. The arc is
- * painted last so neither the needles nor the ball can dull the one mark that decides
- * whether a catch counts. */
+ * live. The rim's full circle is a dim track showing where the reflection arc can
+ * travel, and only the fan's own span is drawn bright, wider than the track and
+ * glowing. The arc is painted last so neither the needles nor the ball can dull the
+ * one mark that decides whether a catch counts. The comb is the game's alone: on
+ * the player page the same ring carries the track's progress instead. */
 static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
 {
-    draw_ring(clip, APP_RHYTHM_NEEDLE_BASE_R, APP_RHYTHM_NEEDLE_HALF_W, rgb(20, 82, 100));
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         const float angle = app_rhythm_needle_angle(model, i) * APP_RHYTHM_DEG_TO_RAD;
         const float dir_x = cosf(angle);
@@ -486,10 +714,10 @@ static void draw_bowl(canvas_clip_t *clip, const app_rhythm_model_t *model)
         draw_capsule(clip, base_x, base_y, tip_x, tip_y, APP_RHYTHM_NEEDLE_HALF_W,
                      needle_color(model->amp[i]));
     }
-    draw_ring(clip, APP_RHYTHM_BOWL_R, APP_RHYTHM_ARC_HALF_W, rgb(17, 64, 78));
+    draw_ring(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_BOWL_R, APP_RHYTHM_ARC_HALF_W,
+              rgb(34, 52, 66));
     draw_rim_arc(clip, model);
 }
-
 
 /* Two-tone disc with both edges anti-aliased: the outer rim fades into the
  * background and the body fades into the rim. */
@@ -522,6 +750,724 @@ static void draw_ball(canvas_clip_t *clip, float ball_x, float ball_y)
     }
 }
 
+/* ---------------------------- player strip -------------------------------- *
+ * Everything the field draws besides the bowl: the disc in the middle, the
+ * progress line and the transport row under the bowl, and the volume card that
+ * a pull from the top edge opens. None of it is an object the renderer knows
+ * about; it is painted inside whatever dirty rectangle the Canvas hands over,
+ * so a region that only holds the ball still costs only the ball.
+ */
+
+/* Filled disc with the same analytic edge as the ball. */
+static void draw_disc_alpha(canvas_clip_t *clip, float cx, float cy, float radius, uint16_t color,
+                            uint32_t opacity)
+{
+    const float outer = radius + 0.5f;
+    int min_x = (int)floorf(cx - outer);
+    int max_x = (int)ceilf(cx + outer);
+    int min_y = (int)floorf(cy - outer);
+    int max_y = (int)ceilf(cy + outer);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    for (int y = min_y; y <= max_y; ++y) {
+        const float dy = (float)y + 0.5f - cy;
+        for (int x = min_x; x <= max_x; ++x) {
+            const float dx = (float)x + 0.5f - cx;
+            const float coverage = outer - sqrtf(dx * dx + dy * dy);
+            if (coverage <= 0.0f) {
+                continue;
+            }
+            uint32_t alpha = coverage >= 1.0f ? 256u : (uint32_t)(coverage * 256.0f);
+            if (opacity < 256u) {
+                alpha = (alpha * opacity) >> 8;
+            }
+            blend_pixel(clip, x, y, color, alpha);
+        }
+    }
+}
+
+static void draw_disc(canvas_clip_t *clip, float cx, float cy, float radius, uint16_t color)
+{
+    draw_disc_alpha(clip, cx, cy, radius, color, 256u);
+}
+
+/* Disc with the same smoothstep edge as draw_ring_soft. The 50% contour is at
+ * `radius`; the coverage is full `soft` px inside it and zero `soft` px out. */
+static void draw_disc_soft(canvas_clip_t *clip, float cx, float cy, float radius, float soft,
+                           uint16_t color, uint32_t opacity)
+{
+    const float outer = radius + soft + 0.5f;
+    int min_x = (int)floorf(cx - outer);
+    int max_x = (int)ceilf(cx + outer);
+    int min_y = (int)floorf(cy - outer);
+    int max_y = (int)ceilf(cy + outer);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    const float span = 2.0f * soft;
+    for (int y = min_y; y <= max_y; ++y) {
+        const float dy = (float)y + 0.5f - cy;
+        for (int x = min_x; x <= max_x; ++x) {
+            const float dx = (float)x + 0.5f - cx;
+            const float alpha_f =
+                soft_step((radius + soft - sqrtf(dx * dx + dy * dy)) / span);
+            if (alpha_f <= 0.0f) {
+                continue;
+            }
+            uint32_t alpha = alpha_f >= 1.0f ? 256u : (uint32_t)(alpha_f * 256.0f);
+            if (opacity < 256u) {
+                alpha = (alpha * opacity) >> 8;
+            }
+            blend_pixel(clip, x, y, color, alpha);
+        }
+    }
+}
+
+/* Rounded rectangle fill with a rim, from the usual box field: one distance per
+ * pixel, and the rim is the same distance sampled 1.2 px inside the edge instead of a
+ * second pass over the whole panel. Only the card uses this, and only when the card
+ * itself is being repainted. */
+static void draw_box(canvas_clip_t *clip, float x0, float y0, float x1, float y1, float radius,
+                     uint16_t fill, uint16_t rim)
+{
+    const float half_w = (x1 - x0) * 0.5f;
+    const float half_h = (y1 - y0) * 0.5f;
+    const float cx = x0 + half_w;
+    const float cy = y0 + half_h;
+    const float r = radius > half_w ? half_w : (radius > half_h ? half_h : radius);
+    const float inner_w = half_w - r;
+    const float inner_h = half_h - r;
+    int min_x = (int)floorf(x0 - 1.0f);
+    int max_x = (int)ceilf(x1 + 1.0f);
+    int min_y = (int)floorf(y0 - 1.0f);
+    int max_y = (int)ceilf(y1 + 1.0f);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    for (int y = min_y; y <= max_y; ++y) {
+        const float py = fabsf((float)y + 0.5f - cy) - inner_h;
+        const float qy = py > 0.0f ? py : 0.0f;
+        for (int x = min_x; x <= max_x; ++x) {
+            const float px = fabsf((float)x + 0.5f - cx) - inner_w;
+            const float qx = px > 0.0f ? px : 0.0f;
+            const float distance = sqrtf(qx * qx + qy * qy) + fminf(fmaxf(px, py), 0.0f) - r;
+            const float coverage = 0.5f - distance;
+            if (coverage <= 0.0f) {
+                continue;
+            }
+            blend_pixel(clip, x, y, distance > -1.2f ? rim : fill,
+                        coverage >= 1.0f ? 256u : (uint32_t)(coverage * 256.0f));
+        }
+    }
+}
+
+/* One anti-aliased triangle, for the transport glyphs. Coverage is the distance to
+ * the nearest edge, which is exact along the boundary; a 24 px icon has no interior
+ * far enough from an edge for the approximation to show. */
+static void draw_triangle(canvas_clip_t *clip, float ax, float ay, float bx, float by, float cx,
+                          float cy, uint16_t color)
+{
+    const float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    if (fabsf(area) < 0.0001f) {
+        return;
+    }
+    const float sign = area > 0.0f ? 1.0f : -1.0f;
+    const float inv_ab = 1.0f / sqrtf((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
+    const float inv_bc = 1.0f / sqrtf((cx - bx) * (cx - bx) + (cy - by) * (cy - by));
+    const float inv_ca = 1.0f / sqrtf((ax - cx) * (ax - cx) + (ay - cy) * (ay - cy));
+    int min_x = (int)floorf(fminf(ax, fminf(bx, cx)) - 1.0f);
+    int max_x = (int)ceilf(fmaxf(ax, fmaxf(bx, cx)) + 1.0f);
+    int min_y = (int)floorf(fminf(ay, fminf(by, cy)) - 1.0f);
+    int max_y = (int)ceilf(fmaxf(ay, fmaxf(by, cy)) + 1.0f);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    for (int y = min_y; y <= max_y; ++y) {
+        const float py = (float)y + 0.5f;
+        for (int x = min_x; x <= max_x; ++x) {
+            const float px = (float)x + 0.5f;
+            const float e0 =
+                (((bx - ax) * (py - ay) - (by - ay) * (px - ax)) * sign) * inv_ab;
+            const float e1 =
+                (((cx - bx) * (py - by) - (cy - by) * (px - bx)) * sign) * inv_bc;
+            const float e2 =
+                (((ax - cx) * (py - cy) - (ay - cy) * (px - cx)) * sign) * inv_ca;
+            const float edge = fminf(e0, fminf(e1, e2)) + 0.5f;
+            if (edge <= 0.0f) {
+                continue;
+            }
+            blend_pixel(clip, x, y, color, edge >= 1.0f ? 256u : (uint32_t)(edge * 256.0f));
+        }
+    }
+}
+
+/* The player page: its ring, progress arc, rhythm bars and controls. All of it is
+ * painted into whatever dirty rectangle the Canvas hands over, exactly like the
+ * game's bowl, so a switch or a changed bar only repaints that region. */
+
+/* Bar colour runs cyan at the top through violet at the bottom and back, matching
+ * the cyan/violet gradient of the fleet music page. */
+static uint16_t stick_color(int index)
+{
+    const int half = APP_RHYTHM_STICKS / 2;
+    const int distance = index <= half ? index : APP_RHYTHM_STICKS - index;
+    const float t = (float)distance / (float)half;
+    return blend565(rgb(25, 211, 255), rgb(124, 92, 255), (uint32_t)(t * 256.0f));
+}
+
+/* Progress arc from 12 o'clock, clockwise, over the shared rim ring. The radial
+ * edge is a smoothstep feather (APP_RHYTHM_PROGRESS_SOFT either side of the
+ * nominal half width) and both angular cuts are smoothstepped over 1 px, so a
+ * head stepping a fraction of a pixel per tick does not show as a hard moving
+ * staircase; it carries a bright head dot, so the current position reads at a
+ * glance. 100% is drawn as a plain soft ring so there is no seam where the two
+ * ends meet. */
+static void draw_progress_arc(canvas_clip_t *clip, float fraction)
+{
+    if (fraction <= 0.0f) {
+        return;
+    }
+    const float radius = APP_RHYTHM_BOWL_R;
+    if (fraction >= 0.9995f) {
+        draw_ring_soft(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, radius,
+                       APP_RHYTHM_PROGRESS_HALF_W, APP_RHYTHM_PROGRESS_SOFT,
+                       rgb(124, 92, 255));
+        return;
+    }
+    const float reach = APP_RHYTHM_PROGRESS_HALF_W + APP_RHYTHM_PROGRESS_SOFT;
+    const float inner_sq = (radius - reach) * (radius - reach);
+    const float outer_sq = (radius + reach) * (radius + reach);
+    const float limit = radius + reach + 1.0f;
+    int min_x = (int)floorf(APP_RHYTHM_CX - limit);
+    int max_x = (int)ceilf(APP_RHYTHM_CX + limit);
+    int min_y = (int)floorf(APP_RHYTHM_CY - limit);
+    int max_y = (int)ceilf(APP_RHYTHM_CY + limit);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    const float sweep = fraction * 360.0f;
+    const float px_per_deg = radius * APP_RHYTHM_DEG_TO_RAD;
+    const float rad_to_deg = 57.2957795f;
+    const float span = 2.0f * APP_RHYTHM_PROGRESS_SOFT;
+    const uint16_t color = rgb(124, 92, 255);
+    for (int y = min_y; y <= max_y; ++y) {
+        const float dy = (float)y + 0.5f - APP_RHYTHM_CY;
+        const float dy_sq = dy * dy;
+        for (int x = min_x; x <= max_x; ++x) {
+            const float dx = (float)x + 0.5f - APP_RHYTHM_CX;
+            const float distance_sq = dx * dx + dy_sq;
+            if (distance_sq <= inner_sq || distance_sq >= outer_sq) {
+                continue;
+            }
+            const float distance = sqrtf(distance_sq);
+            const float radial = soft_step((reach - fabsf(distance - radius)) / span);
+            if (radial <= 0.0f) {
+                continue;
+            }
+            float angle = atan2f(dx, -dy) * rad_to_deg;
+            if (angle < 0.0f) {
+                angle += 360.0f;
+            }
+            const float end_edge = soft_step((sweep - angle) * px_per_deg + 0.5f);
+            const float start_edge = soft_step(angle * px_per_deg + 0.5f);
+            const float edge = end_edge < start_edge ? end_edge : start_edge;
+            if (edge <= 0.0f) {
+                continue;
+            }
+            const float alpha_f = radial * edge;
+            blend_pixel(clip, x, y, color,
+                        alpha_f >= 1.0f ? 256u : (uint32_t)(alpha_f * 256.0f));
+        }
+    }
+    /* Rounded start cap at twelve o'clock, then the bright head dot that rides
+     * the moving end of the arc. */
+    draw_disc_soft(clip, APP_RHYTHM_CX, APP_RHYTHM_CY - radius, APP_RHYTHM_PROGRESS_HALF_W,
+                   APP_RHYTHM_PROGRESS_SOFT, color, 256u);
+    const float angle = sweep * APP_RHYTHM_DEG_TO_RAD;
+    const float head_x = APP_RHYTHM_CX + sinf(angle) * radius;
+    const float head_y = APP_RHYTHM_CY - cosf(angle) * radius;
+    draw_disc_soft(clip, head_x, head_y, APP_RHYTHM_PROGRESS_HEAD_R, 1.2f, rgb(214, 204, 255),
+                   256u);
+    draw_disc_soft(clip, head_x, head_y, APP_RHYTHM_PROGRESS_HEAD_R * 0.45f, 0.8f,
+                   rgb(255, 255, 255), 256u);
+}
+
+static void draw_sticks(canvas_clip_t *clip, const float *lengths)
+{
+    const float step = 2.0f * 3.14159265359f / (float)APP_RHYTHM_STICKS;
+    for (int i = 0; i < APP_RHYTHM_STICKS; ++i) {
+        const float angle = (float)i * step;
+        const float dir_x = sinf(angle);
+        const float dir_y = -cosf(angle);
+        const float r0 = APP_RHYTHM_STICK_BASE_R;
+        const float r1 = r0 + lengths[i];
+        draw_capsule(clip, APP_RHYTHM_CX + dir_x * r0, APP_RHYTHM_CY + dir_y * r0,
+                     APP_RHYTHM_CX + dir_x * r1, APP_RHYTHM_CY + dir_y * r1,
+                     APP_RHYTHM_STICK_HALF_W, stick_color(i));
+    }
+}
+
+static void draw_center_button(canvas_clip_t *clip, bool playing, bool lit)
+{
+    const uint16_t disc = lit ? rgb(10, 26, 36) : rgb(6, 10, 18);
+    draw_disc_alpha(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_PLAY_R, disc,
+                    lit ? 190u : 128u);
+    draw_ring(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_PLAY_R - 0.8f, 0.9f,
+              lit ? rgb(255, 255, 255) : rgb(196, 214, 235));
+    const uint16_t ink = rgb(244, 249, 255);
+    if (playing) {
+        draw_capsule(clip, APP_RHYTHM_CX - 6.5f, APP_RHYTHM_CY - 11.0f, APP_RHYTHM_CX - 6.5f,
+                     APP_RHYTHM_CY + 11.0f, 3.2f, ink);
+        draw_capsule(clip, APP_RHYTHM_CX + 6.5f, APP_RHYTHM_CY - 11.0f, APP_RHYTHM_CX + 6.5f,
+                     APP_RHYTHM_CY + 11.0f, 3.2f, ink);
+    } else {
+        draw_triangle(clip, APP_RHYTHM_CX - 8.0f, APP_RHYTHM_CY - 12.0f, APP_RHYTHM_CX - 8.0f,
+                      APP_RHYTHM_CY + 12.0f, APP_RHYTHM_CX + 13.0f, APP_RHYTHM_CY, ink);
+    }
+}
+
+/* Blends one rasterised text line on the panel at y_top. With viewport_width 0
+ * the whole line is centred; otherwise the line scrolls through a clipped
+ * centreed viewport, wrapping with a gap so the loop is seamless. */
+static void draw_text_line_adv(canvas_clip_t *clip, const rhythm_text_bitmap_t *line, float y_top,
+                               uint16_t color, int viewport_width, float scroll_offset)
+{
+    if (line == NULL || line->alpha == NULL || line->width <= 0 || line->height <= 0) {
+        return;
+    }
+    const int y0 = (int)lroundf(y_top);
+    int min_y = y0;
+    int max_y = y0 + line->height - 1;
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    if (viewport_width <= 0 || line->width <= viewport_width) {
+        const int x0 = (int)lroundf(APP_RHYTHM_CX - (float)line->width * 0.5f);
+        int min_x = x0;
+        int max_x = x0 + line->width - 1;
+        if (min_x < clip_left(clip)) {
+            min_x = clip_left(clip);
+        }
+        if (max_x > clip_right(clip) - 1) {
+            max_x = clip_right(clip) - 1;
+        }
+        for (int y = min_y; y <= max_y; ++y) {
+            const uint8_t *row = &line->alpha[(size_t)(y - y0) * line->width];
+            for (int x = min_x; x <= max_x; ++x) {
+                const uint32_t a = row[x - x0];
+                if (a != 0) {
+                    blend_pixel(clip, x, y, color, a >= 255u ? 256u : a);
+                }
+            }
+        }
+        return;
+    }
+
+    int vx0 = (int)floorf(APP_RHYTHM_CX - (float)viewport_width * 0.5f);
+    int vx1 = vx0 + viewport_width - 1;
+    if (vx0 < clip_left(clip)) {
+        vx0 = clip_left(clip);
+    }
+    if (vx1 > clip_right(clip) - 1) {
+        vx1 = clip_right(clip) - 1;
+    }
+    if (vx1 <= vx0) {
+        return;
+    }
+    const int period = line->width + (int)APP_RHYTHM_SCROLL_GAP;
+    int off = (int)floorf(scroll_offset) % period;
+    if (off < 0) {
+        off += period;
+    }
+    const int base0 = (int)floorf(APP_RHYTHM_CX - (float)viewport_width * 0.5f) - off;
+    for (int copy = 0; copy < 2; ++copy) {
+        const int base = base0 + copy * period;
+        int min_x = base > vx0 ? base : vx0;
+        int max_x = base + line->width - 1;
+        if (max_x > vx1) {
+            max_x = vx1;
+        }
+        if (max_x < min_x) {
+            continue;
+        }
+        for (int y = min_y; y <= max_y; ++y) {
+            const uint8_t *row = &line->alpha[(size_t)(y - y0) * line->width];
+            for (int x = min_x; x <= max_x; ++x) {
+                const int src = x - base;
+                if (src < 0 || src >= line->width) {
+                    continue;
+                }
+                const uint32_t a = row[src];
+                if (a != 0) {
+                    blend_pixel(clip, x, y, color, a >= 255u ? 256u : a);
+                }
+            }
+        }
+    }
+}
+
+static void draw_text_line(canvas_clip_t *clip, const rhythm_text_bitmap_t *line, float y_top,
+                           uint16_t color)
+{
+    draw_text_line_adv(clip, line, y_top, color, 0, 0.0f);
+}
+
+/* ------------------------- cover disc and time line ------------------------ *
+ * There is no album art on this link, so the cover is a duotone disc whose pair of
+ * colours is picked from the track id: every track still gives the page its own
+ * tint, the way the fleet music page takes its backdrop colour from the cover.
+ * The wash behind it fades to nothing at WASH_R, so it never touches the rim. */
+
+typedef struct {
+    uint16_t from;
+    uint16_t to;
+} cover_palette_t;
+
+static uint32_t cover_key(const app_rhythm_media_t *media)
+{
+    return media->connected ? media->track_id : 0u;
+}
+
+static cover_palette_t cover_palette(uint32_t key)
+{
+    if (key == 0u) {
+        return (cover_palette_t) {rgb(34, 52, 110), rgb(64, 38, 130)};
+    }
+    switch (key % 5u) {
+    case 0:
+        return (cover_palette_t) {rgb(36, 112, 255), rgb(53, 208, 255)};
+    case 1:
+        return (cover_palette_t) {rgb(96, 72, 255), rgb(216, 86, 255)};
+    case 2:
+        return (cover_palette_t) {rgb(255, 82, 120), rgb(255, 170, 74)};
+    case 3:
+        return (cover_palette_t) {rgb(16, 184, 146), rgb(53, 208, 255)};
+    default:
+        return (cover_palette_t) {rgb(242, 96, 60), rgb(124, 92, 255)};
+    }
+}
+
+static void draw_wash(canvas_clip_t *clip, uint32_t key)
+{
+    const cover_palette_t pal = cover_palette(key);
+    const uint16_t color = blend565(pal.from, pal.to, 150u);
+    const float radius = APP_RHYTHM_WASH_R;
+    const float r2_max = radius * radius;
+    int min_x = (int)floorf(APP_RHYTHM_CX - radius);
+    int max_x = (int)ceilf(APP_RHYTHM_CX + radius);
+    int min_y = (int)floorf(APP_RHYTHM_CY - radius);
+    int max_y = (int)ceilf(APP_RHYTHM_CY + radius);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    const float inv = 1.0f / r2_max;
+    for (int y = min_y; y <= max_y; ++y) {
+        const float dy = (float)y + 0.5f - APP_RHYTHM_CY;
+        const float dy_sq = dy * dy;
+        for (int x = min_x; x <= max_x; ++x) {
+            const float dx = (float)x + 0.5f - APP_RHYTHM_CX;
+            const float u = 1.0f - (dx * dx + dy_sq) * inv;
+            if (u <= 0.0f) {
+                continue;
+            }
+            const float a = u * u * 0.34f;
+            blend_pixel(clip, x, y, color, (uint32_t)(a * 256.0f));
+        }
+    }
+}
+
+/* Duotone disc along the down-right diagonal with an analytic edge. */
+static void draw_gradient_disc(canvas_clip_t *clip, float cx, float cy, float radius,
+                               uint16_t from, uint16_t to)
+{
+    const float outer = radius + 0.5f;
+    const float inv = 1.0f / (2.8284271f * radius);
+    int min_x = (int)floorf(cx - outer);
+    int max_x = (int)ceilf(cx + outer);
+    int min_y = (int)floorf(cy - outer);
+    int max_y = (int)ceilf(cy + outer);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    for (int y = min_y; y <= max_y; ++y) {
+        const float dy = (float)y + 0.5f - cy;
+        for (int x = min_x; x <= max_x; ++x) {
+            const float dx = (float)x + 0.5f - cx;
+            const float coverage = outer - sqrtf(dx * dx + dy * dy);
+            if (coverage <= 0.0f) {
+                continue;
+            }
+            float t = 0.5f + (dx + dy) * inv;
+            t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+            const uint16_t color = blend565(from, to, (uint32_t)(t * 256.0f));
+            const uint32_t alpha =
+                coverage >= 1.0f ? 256u : (uint32_t)(coverage * 256.0f);
+            blend_pixel(clip, x, y, color, alpha);
+        }
+    }
+}
+
+static void draw_art_disc(canvas_clip_t *clip, const uint16_t *pixels, int size)
+{
+    const float radius = APP_RHYTHM_COVER_R;
+    const float outer = radius + 0.5f;
+    const float scale = (float)size / (2.0f * radius);
+    int min_x = (int)floorf(APP_RHYTHM_CX - outer);
+    int max_x = (int)ceilf(APP_RHYTHM_CX + outer);
+    int min_y = (int)floorf(APP_RHYTHM_CY - outer);
+    int max_y = (int)ceilf(APP_RHYTHM_CY + outer);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    for (int y = min_y; y <= max_y; ++y) {
+        const float dy = (float)y + 0.5f - APP_RHYTHM_CY;
+        for (int x = min_x; x <= max_x; ++x) {
+            const float dx = (float)x + 0.5f - APP_RHYTHM_CX;
+            const float coverage = outer - sqrtf(dx * dx + dy * dy);
+            if (coverage <= 0.0f) {
+                continue;
+            }
+            int u = (int)lroundf((dx + radius) * scale - 0.5f);
+            int v = (int)lroundf((dy + radius) * scale - 0.5f);
+            if (u < 0) {
+                u = 0;
+            } else if (u >= size) {
+                u = size - 1;
+            }
+            if (v < 0) {
+                v = 0;
+            } else if (v >= size) {
+                v = size - 1;
+            }
+            const uint16_t color = pixels[(size_t)v * size + u];
+            const uint32_t alpha =
+                coverage >= 1.0f ? 256u : (uint32_t)(coverage * 256.0f);
+            blend_pixel(clip, x, y, color, alpha);
+        }
+    }
+}
+
+static void draw_cover(canvas_clip_t *clip, const struct app_rhythm *state, uint32_t key)
+{
+    bool drew_art = false;
+    if (state->cover_lock != NULL && key != 0 && state->cover_pixels != NULL &&
+        xSemaphoreTake(state->cover_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (state->cover_id == key) {
+            draw_art_disc(clip, state->cover_pixels, APP_RHYTHM_COVER_SIZE);
+            drew_art = true;
+        }
+        xSemaphoreGive(state->cover_lock);
+    }
+    if (drew_art) {
+        draw_ring(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_COVER_R - 1.0f, 1.0f,
+                  rgb(168, 176, 204));
+        return;
+    }
+    const cover_palette_t pal = cover_palette(key);
+    draw_gradient_disc(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_COVER_R, pal.from,
+                       pal.to);
+    const uint16_t glint = blend565(pal.from, rgb(255, 255, 255), 100u);
+    draw_ring(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_COVER_R - 1.0f, 1.0f, glint);
+}
+
+/* 5x7 pixel font for the time line: digits, colon and slash only. */
+static const uint8_t *time_glyph(char ch)
+{
+    static const uint8_t digits[10][7] = {
+        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
+        {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}, {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E},
+        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
+        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
+        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C},
+    };
+    static const uint8_t colon[7] = {0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00};
+    static const uint8_t slash[7] = {0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x00};
+    if (ch >= '0' && ch <= '9') {
+        return digits[ch - '0'];
+    }
+    if (ch == ':') {
+        return colon;
+    }
+    if (ch == '/') {
+        return slash;
+    }
+    return NULL;
+}
+
+static void fill_rect(canvas_clip_t *clip, int x0, int y0, int x1, int y1, uint16_t color)
+{
+    if (x0 < clip_left(clip)) {
+        x0 = clip_left(clip);
+    }
+    if (y0 < clip_top(clip)) {
+        y0 = clip_top(clip);
+    }
+    if (x1 > clip_right(clip) - 1) {
+        x1 = clip_right(clip) - 1;
+    }
+    if (y1 > clip_bottom(clip) - 1) {
+        y1 = clip_bottom(clip) - 1;
+    }
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            blend_pixel(clip, x, y, color, 256u);
+        }
+    }
+}
+
+static void draw_time_text(canvas_clip_t *clip, const char *text)
+{
+    const int scale = 2;
+    const int advance = 6 * scale;
+    const int len = (int)strlen(text);
+    if (len <= 0) {
+        return;
+    }
+    const int width = len * advance - scale;
+    const int x0 = (int)(APP_RHYTHM_CX + 0.5f) - width / 2;
+    const int y0 = (int)APP_RHYTHM_TIME_Y;
+    const uint16_t color = rgb(138, 138, 153);
+    for (int i = 0; i < len; ++i) {
+        const uint8_t *glyph = time_glyph(text[i]);
+        if (!glyph) {
+            continue;
+        }
+        const int gx = x0 + i * advance;
+        for (int row = 0; row < 7; ++row) {
+            const uint8_t bits = glyph[row];
+            if (!bits) {
+                continue;
+            }
+            for (int col = 0; col < 5; ++col) {
+                if (bits & (1u << (4 - col))) {
+                    fill_rect(clip, gx + col * scale, y0 + row * scale, gx + col * scale + scale - 1,
+                              y0 + row * scale + scale - 1, color);
+                }
+            }
+        }
+    }
+}
+
+static void draw_player(canvas_clip_t *clip, const struct app_rhythm *state)
+{
+    draw_wash(clip, state->cover_track);
+    draw_ring_soft(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_BOWL_R,
+                   APP_RHYTHM_PROGRESS_HALF_W, APP_RHYTHM_PROGRESS_SOFT, rgb(28, 32, 52));
+    draw_progress_arc(clip, state->progress);
+    draw_sticks(clip, state->stick_len);
+    draw_cover(clip, state, state->cover_track);
+    draw_center_button(clip, state->playing_drawn, state->btn_lit_drawn == 1);
+    draw_time_text(clip, state->time_drawn);
+    draw_text_line(clip, &state->line_status, APP_RHYTHM_STATUS_Y, rgb(124, 92, 255));
+    draw_text_line_adv(clip, &state->line_title, APP_RHYTHM_TITLE_Y, rgb(242, 242, 242),
+                       APP_RHYTHM_TITLE_MAX_W, state->title_scroll);
+    draw_text_line_adv(clip, &state->line_artist, APP_RHYTHM_ARTIST_Y, rgb(138, 138, 153),
+                       APP_RHYTHM_ARTIST_MAX_W, state->artist_scroll);
+}
+
+/* The volume card, opened by pulling down from the top edge: a rounded panel that
+ * carries a speaker glyph and the volume slider. It is drawn over either page. */
+static void draw_card(canvas_clip_t *clip, int volume)
+{
+    const uint16_t ink = rgb(126, 152, 172);
+    draw_box(clip, APP_RHYTHM_CARD_X0, APP_RHYTHM_CARD_Y0, APP_RHYTHM_CARD_X1,
+             APP_RHYTHM_CARD_Y1, APP_RHYTHM_CARD_R, rgb(15, 21, 29), rgb(39, 55, 70));
+    draw_box(clip, 138.0f, 73.0f, 148.0f, 83.0f, 1.0f, ink, ink);
+    draw_triangle(clip, 148.0f, 73.0f, 148.0f, 83.0f, 158.0f, 88.0f, ink);
+    draw_triangle(clip, 148.0f, 73.0f, 158.0f, 88.0f, 158.0f, 68.0f, ink);
+    draw_capsule(clip, APP_RHYTHM_CARD_BAR_X0, APP_RHYTHM_CARD_BAR_Y, APP_RHYTHM_CARD_BAR_X1,
+                 APP_RHYTHM_CARD_BAR_Y, APP_RHYTHM_CARD_BAR_HALF_W, rgb(28, 38, 48));
+    const float span = APP_RHYTHM_CARD_BAR_X1 - APP_RHYTHM_CARD_BAR_X0;
+    const float level = volume <= 0 ? 0.0f : (volume >= 100 ? 1.0f : (float)volume / 100.0f);
+    const float knob_x = APP_RHYTHM_CARD_BAR_X0 + span * level;
+    draw_capsule(clip, APP_RHYTHM_CARD_BAR_X0, APP_RHYTHM_CARD_BAR_Y, knob_x,
+                 APP_RHYTHM_CARD_BAR_Y, APP_RHYTHM_CARD_BAR_HALF_W, rgb(25, 211, 255));
+    draw_disc(clip, knob_x, APP_RHYTHM_CARD_BAR_Y, APP_RHYTHM_CARD_KNOB_R, rgb(242, 247, 251));
+}
+
+/* The only affordance the pull has is the rim itself: the old top handle sat on
+ * the outer ring and read as stray tangential pixels, so it is gone. */
+
+static gsp_rect_t arc_ring_rect(void);
+static gsp_rect_t arc_span_rect(float from, float to);
+static gsp_rect_t arc_head_rect(float fraction);
+
 static void canvas_draw(const esp_gsp_canvas_surface_t *surface, void *user_ctx)
 {
     struct app_rhythm *state = user_ctx;
@@ -546,8 +1492,15 @@ static void canvas_draw(const esp_gsp_canvas_surface_t *surface, void *user_ctx)
         .height = surface->height,
     };
     fill_field(&clip);
-    draw_bowl(&clip, &state->draw);
-    draw_ball(&clip, state->draw.ball_x, state->draw.ball_y);
+    if (state->page_drawn) {
+        draw_player(&clip, state);
+    } else {
+        draw_bowl(&clip, &state->draw);
+        draw_ball(&clip, state->draw.ball_x, state->draw.ball_y);
+    }
+    if (state->card_drawn) {
+        draw_card(&clip, state->volume_drawn);
+    }
 }
 
 /* Canvas-local rectangle from float edges, clamped to the field and guaranteed
@@ -654,9 +1607,800 @@ static void invalidate(struct app_rhythm *state, gsp_rect_t rect)
     ++state->bands;
 }
 
+/* --------------------- player page: touch and repaint ---------------------- */
+
+/* Everything the player page draws: text stack, cover, wash, bars and time.
+ * One rectangle covers a whole page turn. */
+static gsp_rect_t player_widget_rect(void)
+{
+    return bounds_rect(APP_RHYTHM_CX - 176.0f, 12.0f, APP_RHYTHM_CX + 176.0f, 430.0f);
+}
+
+static gsp_rect_t wash_bounds(void)
+{
+    const float reach = APP_RHYTHM_WASH_R + 2.0f;
+    return bounds_rect(APP_RHYTHM_CX - reach, APP_RHYTHM_CY - reach, APP_RHYTHM_CX + reach,
+                       APP_RHYTHM_CY + reach);
+}
+
+static gsp_rect_t time_bounds(void)
+{
+    return bounds_rect(APP_RHYTHM_CX - 84.0f, APP_RHYTHM_TIME_Y - 2.0f, APP_RHYTHM_CX + 84.0f,
+                       APP_RHYTHM_TIME_Y + 16.0f);
+}
+
+static gsp_rect_t text_bounds(const rhythm_text_bitmap_t *line, float y_top)
+{
+    if (line == NULL || line->alpha == NULL || line->width <= 0 || line->height <= 0) {
+        return bounds_rect(0.0f, 0.0f, 1.0f, 1.0f);
+    }
+    const float left = floorf(APP_RHYTHM_CX - (float)line->width * 0.5f) - 2.0f;
+    const float top = floorf(y_top) - 2.0f;
+    return bounds_rect(left, top, left + (float)line->width + 4.0f,
+                       top + (float)line->height + 4.0f);
+}
+
+/* Text line redrawn wherever the line is centred or scrolling. */
+static gsp_rect_t text_view_bounds(const rhythm_text_bitmap_t *line, int height_fallback,
+                                   int max_width, float y_top)
+{
+    const int height = (line != NULL && line->height > 0) ? line->height : height_fallback;
+    const float left = floorf(APP_RHYTHM_CX - (float)max_width * 0.5f) - 2.0f;
+    const float top = floorf(y_top) - 2.0f;
+    return bounds_rect(left, top, left + (float)max_width + 4.0f,
+                       top + (float)height + 4.0f);
+}
+
+static gsp_rect_t cover_bounds(void)
+{
+    const float reach = APP_RHYTHM_COVER_R + 2.0f;
+    return bounds_rect(APP_RHYTHM_CX - reach, APP_RHYTHM_CY - reach, APP_RHYTHM_CX + reach,
+                       APP_RHYTHM_CY + reach);
+}
+
+/* Re-rasterises one text line only when its string changes. */
+static void sync_text_line(struct app_rhythm *state, rhythm_text_bitmap_t *line, char *shown,
+                           size_t cap, const char *text, int px, int max_width, float y_top,
+                           bool shown_page)
+{
+    if (shown == NULL || text == NULL || cap == 0) {
+        return;
+    }
+    if (strncmp(shown, text, cap - 1) == 0) {
+        return;
+    }
+    if (shown_page && line->alpha != NULL) {
+        invalidate(state, text_bounds(line, y_top));
+    }
+    app_rhythm_text_free(line);
+    strncpy(shown, text, cap - 1);
+    shown[cap - 1] = '\0';
+    if (shown[0] != '\0') {
+        if (!app_rhythm_text_render(text, px, max_width, line)) {
+            memset(line, 0, sizeof(*line));
+        }
+    }
+    if (shown_page && line->alpha != NULL) {
+        invalidate(state, text_bounds(line, y_top));
+    }
+}
+
+/* Title/artist lines are rendered in full; when they outgrow the viewport the
+ * renderer scrolls them through the same centred band instead of truncating. */
+static void sync_scroll_line(struct app_rhythm *state, rhythm_text_bitmap_t *line, char *shown,
+                             size_t cap, const char *text, int px, int max_width, float y_top,
+                             bool shown_page, bool *scrollable, float *scroll, float *pause,
+                             int *drawn_offset)
+{
+    if (shown == NULL || text == NULL || cap == 0) {
+        return;
+    }
+    if (strncmp(shown, text, cap - 1) == 0) {
+        return;
+    }
+    const int fallback_h = app_rhythm_text_height(px);
+    if (shown_page) {
+        invalidate(state, text_view_bounds(line, fallback_h, max_width, y_top));
+    }
+    app_rhythm_text_free(line);
+    strncpy(shown, text, cap - 1);
+    shown[cap - 1] = '\0';
+    *scrollable = false;
+    *scroll = 0.0f;
+    *pause = APP_RHYTHM_SCROLL_PAUSE_S;
+    *drawn_offset = 0;
+    if (shown[0] != '\0') {
+        if (app_rhythm_text_render(text, px, 0, line)) {
+            *scrollable = line->width > max_width;
+        } else {
+            memset(line, 0, sizeof(*line));
+        }
+    }
+    if (shown_page) {
+        invalidate(state, text_view_bounds(line, fallback_h, max_width, y_top));
+    }
+}
+
+static void update_scroll_line(struct app_rhythm *state, const rhythm_text_bitmap_t *line,
+                               int height_fallback, bool scrollable, float *scroll, float *pause,
+                               int *drawn_offset, int max_width, float y_top, bool shown,
+                               float dt)
+{
+    if (!scrollable || line->alpha == NULL || line->width <= 0) {
+        return;
+    }
+    if (*pause > 0.0f) {
+        *pause -= dt;
+        if (*pause > 0.0f) {
+            return;
+        }
+    }
+    const float period = (float)line->width + APP_RHYTHM_SCROLL_GAP;
+    *scroll += dt * APP_RHYTHM_SCROLL_SPEED;
+    if (*scroll >= period) {
+        *scroll -= period;
+    }
+    const int off = (int)floorf(*scroll);
+    if (off != *drawn_offset) {
+        *drawn_offset = off;
+        if (shown) {
+            invalidate(state, text_view_bounds(line, height_fallback, max_width, y_top));
+        }
+    }
+}
+
+/* Bounding box of the progress arc between two fractions (top = 0, clockwise).
+ * The radial span covers the whole progress stroke and the head dot, not just
+ * the stroke's outer edge: the earlier box hugged the outer radius, so each
+ * sliver repaint only painted the outer part of the band and the inner half was
+ * left showing the dim track, which is why the arc looked broken and blobby. */
+static gsp_rect_t arc_span_rect(float from, float to)
+{
+    const float half = APP_RHYTHM_PROGRESS_HALF_W + APP_RHYTHM_PROGRESS_SOFT + 1.0f;
+    const float head = APP_RHYTHM_PROGRESS_HEAD_R + 1.5f;
+    const float glow = APP_RHYTHM_ARC_GLOW_IN + 1.0f;
+    float reach = half > head ? half : head;
+    if (glow > reach) {
+        reach = glow;
+    }
+    const float r_out = APP_RHYTHM_BOWL_R + reach;
+    const float r_in = APP_RHYTHM_BOWL_R - reach;
+    const float a0 = from * 360.0f;
+    const float a1 = to * 360.0f;
+    int steps = (int)ceilf((a1 - a0) / 3.0f);
+    if (steps < 1) {
+        steps = 1;
+    }
+    float x1 = APP_RHYTHM_CX + r_out;
+    float x2 = APP_RHYTHM_CX - r_out;
+    float y1 = APP_RHYTHM_CY + r_out;
+    float y2 = APP_RHYTHM_CY - r_out;
+    for (int i = 0; i <= steps; ++i) {
+        const float a = (a0 + (a1 - a0) * (float)i / (float)steps) * APP_RHYTHM_DEG_TO_RAD;
+        const float px = sinf(a);
+        const float py = -cosf(a);
+        for (int k = 0; k < 2; ++k) {
+            const float r = k == 0 ? r_out : r_in;
+            const float x = APP_RHYTHM_CX + px * r;
+            const float y = APP_RHYTHM_CY + py * r;
+            x1 = x < x1 ? x : x1;
+            x2 = x > x2 ? x : x2;
+            y1 = y < y1 ? y : y1;
+            y2 = y > y2 ? y : y2;
+        }
+    }
+    return bounds_rect(x1 - 1.0f, y1 - 1.0f, x2 + 1.0f, y2 + 1.0f);
+}
+
+/* One rectangle around the whole progress ring: a page turn repaints it in a
+ * single dirty area instead of a fan of overlapping arc chunks. */
+static gsp_rect_t arc_ring_rect(void)
+{
+    const float reach = APP_RHYTHM_BOWL_R + APP_RHYTHM_ARC_GLOW_IN + 2.0f;
+    return bounds_rect(APP_RHYTHM_CX - reach, APP_RHYTHM_CY - reach, APP_RHYTHM_CX + reach,
+                       APP_RHYTHM_CY + reach);
+}
+
+/* Bounding box of the bright head dot at the end of the progress arc. */
+static gsp_rect_t arc_head_rect(float fraction)
+{
+    const float angle = fraction * 360.0f * APP_RHYTHM_DEG_TO_RAD;
+    const float hx = APP_RHYTHM_CX + sinf(angle) * APP_RHYTHM_BOWL_R;
+    const float hy = APP_RHYTHM_CY - cosf(angle) * APP_RHYTHM_BOWL_R;
+    const float reach = APP_RHYTHM_PROGRESS_HEAD_R + 2.0f;
+    return bounds_rect(hx - reach, hy - reach, hx + reach, hy + reach);
+}
+
+static bool rect_has_area(gsp_rect_t rect)
+{
+    return rect.x2 > rect.x1 && rect.y2 > rect.y1;
+}
+
+/* Builds the damage for one progress change. The head only ever moves a small
+ * step per tick (a seek is eased at APP_RHYTHM_PROGRESS_SEEK_STEP), so this is
+ * always one narrow slice around the old and new head: a fragmented set of
+ * arc rectangles would overflow the renderer's invalidation list and leave
+ * unrepainted stretches of the rim behind a seek. */
+static void progress_queue_change(struct app_rhythm *state, float from, float to,
+                                  gsp_rect_t *single)
+{
+    (void)state;
+    *single = (gsp_rect_t) {0};
+    const float lo = from < to ? from : to;
+    const float hi = from < to ? to : from;
+    const bool head_from = from > 0.0f && from < 0.9995f;
+    const bool head_to = to > 0.0f && to < 0.9995f;
+    gsp_rect_t rect = arc_span_rect(lo, hi);
+    if (head_from) {
+        rect = rect_union(rect, arc_head_rect(from));
+    }
+    if (head_to) {
+        rect = rect_union(rect, arc_head_rect(to));
+    }
+    *single = rect;
+}
+
+/* Ages the rolling progress damage one tick and resubmits whatever is still
+ * active, so an invalidation absorbed by an in-flight frame is retried. */
+static void progress_flush_damage(struct app_rhythm *state, gsp_rect_t rect_now)
+{
+    const int slot = state->progress_damage_next;
+    state->progress_damage[slot] = rect_now;
+    state->progress_damage_next = (slot + 1) % APP_RHYTHM_PROGRESS_DAMAGE_FRAMES;
+    gsp_rect_t damage = {0};
+    bool any = false;
+    for (int i = 0; i < APP_RHYTHM_PROGRESS_DAMAGE_FRAMES; ++i) {
+        if (!rect_has_area(state->progress_damage[i])) {
+            continue;
+        }
+        damage = any ? rect_union(damage, state->progress_damage[i]) : state->progress_damage[i];
+        any = true;
+    }
+    if (any) {
+        invalidate(state, damage);
+    }
+}
+
+static void progress_reset_damage(struct app_rhythm *state)
+{
+    memset(state->progress_damage, 0, sizeof(state->progress_damage));
+    state->progress_damage_next = 0;
+}
+
+static gsp_rect_t card_rect(void)
+{
+    return bounds_rect(APP_RHYTHM_CARD_X0 - 1.0f, APP_RHYTHM_CARD_Y0 - 1.0f,
+                       APP_RHYTHM_CARD_X1 + 1.0f, APP_RHYTHM_CARD_Y1 + 1.0f);
+}
+
+static gsp_rect_t slider_rect(void)
+{
+    const float reach = APP_RHYTHM_CARD_KNOB_R + 1.0f;
+    return bounds_rect(APP_RHYTHM_CARD_BAR_X0 - reach, APP_RHYTHM_CARD_BAR_Y - reach,
+                       APP_RHYTHM_CARD_BAR_X1 + reach, APP_RHYTHM_CARD_BAR_Y + reach);
+}
+
+static gsp_rect_t play_button_rect(void)
+{
+    const float reach = APP_RHYTHM_PLAY_R + 1.0f;
+    return bounds_rect(APP_RHYTHM_CX - reach, APP_RHYTHM_CY - reach, APP_RHYTHM_CX + reach,
+                       APP_RHYTHM_CY + reach);
+}
+
+static int button_at(float x, float y)
+{
+    const float dxp = x - APP_RHYTHM_CX;
+    const float dyp = y - APP_RHYTHM_CY;
+    if (dxp * dxp + dyp * dyp <= APP_RHYTHM_PLAY_HIT * APP_RHYTHM_PLAY_HIT) {
+        return 1;
+    }
+    return -1;
+}
+
+/* Maps a point on the card's slider to a volume. Outside the track it pins to an
+ * end, which is what a finger that ran off the panel edge expects. */
+static int volume_at(float x)
+{
+    const float span = APP_RHYTHM_CARD_BAR_X1 - APP_RHYTHM_CARD_BAR_X0;
+    float level = (x - APP_RHYTHM_CARD_BAR_X0) / span;
+    level = level < 0.0f ? 0.0f : (level > 1.0f ? 1.0f : level);
+    return (int)(level * 100.0f + 0.5f);
+}
+
+/* Turns the page if the gesture that is under way is a long enough horizontal
+ * swipe; each edge clamps, so the game page has nothing to its left. */
+static bool page_swipe(struct app_rhythm *state, float x, float y)
+{
+    if (state->swipe_fired) {
+        return false;
+    }
+    const float dx = x - state->swipe_x0;
+    const float dy = y - state->swipe_y0;
+    if (fabsf(dx) < APP_RHYTHM_SWIPE_TRIGGER || fabsf(dx) < 1.5f * fabsf(dy)) {
+        return false;
+    }
+    if (dx < 0.0f && !state->page_player) {
+        state->page_player = true;
+        state->swipe_fired = true;
+        return true;
+    }
+    if (dx > 0.0f && state->page_player) {
+        state->page_player = false;
+        state->swipe_fired = true;
+        return true;
+    }
+    return false;
+}
+
+static void player_press(struct app_rhythm *state, float x, float y)
+{
+    if (state->card_open) {
+        /* The slider is the card's only control; any other touch closes it. */
+        if (fabsf(y - APP_RHYTHM_CARD_BAR_Y) <= APP_RHYTHM_CARD_BAR_HIT) {
+            const int volume = volume_at(x);
+            state->touch_mode = APP_RHYTHM_TOUCH_SLIDER;
+            state->volume_pending = volume;
+            state->media.volume = (uint8_t)volume;
+            return;
+        }
+        state->card_open = false;
+        state->touch_mode = APP_RHYTHM_TOUCH_IDLE;
+        return;
+    }
+    if (y <= APP_RHYTHM_PULL_ZONE) {
+        state->touch_mode = APP_RHYTHM_TOUCH_PULL;
+        state->swipe_x0 = x;
+        state->swipe_y0 = y;
+        state->swipe_fired = false;
+        return;
+    }
+    if (state->page_player) {
+        const int button = button_at(x, y);
+        if (button >= 0) {
+            state->touch_mode = APP_RHYTHM_TOUCH_BUTTON;
+            state->btn_lit = (int8_t)button;
+            return;
+        }
+    }
+    /* Whatever else the finger lands on is the start of a page swipe; a press that
+     * never travels far enough simply does nothing. */
+    state->touch_mode = APP_RHYTHM_TOUCH_SWIPE;
+    state->swipe_x0 = x;
+    state->swipe_y0 = y;
+    state->swipe_fired = false;
+}
+
+static void player_move(struct app_rhythm *state, float x, float y)
+{
+    switch (state->touch_mode) {
+    case APP_RHYTHM_TOUCH_SLIDER: {
+        const int volume = volume_at(x);
+        state->volume_pending = volume;
+        state->media.volume = (uint8_t)volume;
+        break;
+    }
+    case APP_RHYTHM_TOUCH_BUTTON:
+        state->btn_lit = (int8_t)button_at(x, y);
+        break;
+    case APP_RHYTHM_TOUCH_PULL: {
+        /* A pull that starts in the top band may still be meant as a page swipe if
+         * it goes sideways instead of down. */
+        if (page_swipe(state, x, y)) {
+            break;
+        }
+        const float dy = y - state->swipe_y0;
+        if (dy > APP_RHYTHM_PULL_TRIGGER) {
+            state->card_open = true;
+            state->touch_mode = APP_RHYTHM_TOUCH_IDLE;
+        }
+        break;
+    }
+    case APP_RHYTHM_TOUCH_SWIPE:
+        (void)page_swipe(state, x, y);
+        break;
+    default:
+        break;
+    }
+}
+
+static void player_release(struct app_rhythm *state, float x, float y)
+{
+    if (state->touch_mode == APP_RHYTHM_TOUCH_BUTTON && state->player) {
+        const int button = button_at(x, y);
+        if (button == 1 && button == state->btn_lit && state->player->toggle) {
+            state->player->toggle();
+            ESP_LOGI(TAG, "transport toggle");
+        }
+    }
+    state->btn_lit = -1;
+    state->touch_mode = APP_RHYTHM_TOUCH_IDLE;
+    state->touch_active = false;
+}
+
+/* Touch arrives as samples rather than transitions, on the render task immediately
+ * before gesture routing. Nothing here repaints: the tick compares the page's state
+ * with what is on screen and dirties it, so every invalidation this app issues comes
+ * from one place. */
+static void pointer_observer(esp_gsp_handle_t ui, int32_t x, int32_t y, bool pressed,
+                             void *user_ctx)
+{
+    struct app_rhythm *state = user_ctx;
+    (void)ui;
+    if (!pressed) {
+        if (state->touch_active) {
+            player_release(state, (float)x, (float)y);
+        }
+        return;
+    }
+    if (state->touch_active) {
+        player_move(state, (float)x, (float)y);
+    } else {
+        state->touch_active = true;
+        player_press(state, (float)x, (float)y);
+    }
+}
+
+static void media_refresh(struct app_rhythm *state, int64_t now_us)
+{
+    if (now_us - state->media_poll_us < APP_RHYTHM_MEDIA_POLL_US) {
+        return;
+    }
+    state->media_poll_us = now_us;
+    if (state->player && state->player->read) {
+        app_rhythm_media_t media;
+        if (state->player->read(&media) && media.connected) {
+            /* A volume this device just set is ahead of the phone's echo by a poll or two,
+             * and taking the echo would pull the knob back under the finger. */
+            const uint8_t local = state->media.volume;
+            state->media = media;
+            if (now_us - state->volume_us < APP_RHYTHM_VOLUME_ECHO_US) {
+                state->media.volume = local;
+            }
+            return;
+        }
+    }
+}
+
+/* The phone reports a position sample, not a clock: a page that only repaints on its
+ * own tick has to carry the sample forward or the line advances in one-second
+ * steps. */
+static uint32_t media_position_ms(const struct app_rhythm *state, int64_t now_us)
+{
+    const app_rhythm_media_t *media = &state->media;
+    if (!media->playing || media->position_us <= 0) {
+        return media->position_ms;
+    }
+    uint32_t position = media->position_ms;
+    const int64_t elapsed = (now_us - media->position_us) / 1000;
+    if (elapsed > 0) {
+        position += (uint32_t)elapsed;
+    }
+    if (media->duration_ms > 0 && position > media->duration_ms) {
+        position = media->duration_ms;
+    }
+    return position;
+}
+
+/* Bar target length for one of the sticks: the peak of the band group it covers.
+ * The model's own attack/release smoothing is reused, so bars move with the same
+ * envelope as the comb on the game page. */
+static float stick_target_len(const struct app_rhythm *state, int index)
+{
+    const int count = APP_RHYTHM_BANDS;
+    const int lo = (index * count) / APP_RHYTHM_STICKS;
+    int hi = ((index + 1) * count) / APP_RHYTHM_STICKS;
+    if (hi <= lo) {
+        hi = lo + 1;
+    }
+    if (hi > count) {
+        hi = count;
+    }
+    float amp = 0.0f;
+    for (int b = lo; b < hi; ++b) {
+        const float v = state->draw.amp[b];
+        if (v > amp) {
+            amp = v;
+        }
+    }
+    return APP_RHYTHM_STICK_MIN_LEN + amp * (APP_RHYTHM_STICK_MAX_LEN - APP_RHYTHM_STICK_MIN_LEN);
+}
+
+static void sticks_fill_all(struct app_rhythm *state)
+{
+    for (int i = 0; i < APP_RHYTHM_STICKS; ++i) {
+        state->stick_len[i] = stick_target_len(state, i);
+    }
+    state->stick_group = 0;
+}
+
+/* Bar groups: six consecutive runs of five or six bars whose combined bounding
+ * box stays under one 16320 px canvas clip. */
+static const uint8_t k_stick_group_first[APP_RHYTHM_STICK_GROUPS] = {0, 5, 11, 16, 21, 27};
+static const uint8_t k_stick_group_last[APP_RHYTHM_STICK_GROUPS] = {5, 11, 16, 21, 27, 32};
+
+/* Grows the bounding box by the ink a bar covers at `length` px: the capsule's
+ * two ends plus its half width and the anti-aliased skirt. */
+static void stick_bounds_add(int index, float length, float *bx1, float *by1, float *bx2,
+                             float *by2)
+{
+    const float step = 2.0f * 3.14159265359f / (float)APP_RHYTHM_STICKS;
+    const float angle = (float)index * step;
+    const float dir_x = sinf(angle);
+    const float dir_y = -cosf(angle);
+    const float margin = APP_RHYTHM_STICK_HALF_W + 2.5f;
+    const float r0 = APP_RHYTHM_STICK_BASE_R;
+    const float r1 = r0 + length;
+    const float xs[2] = {APP_RHYTHM_CX + dir_x * r0, APP_RHYTHM_CX + dir_x * r1};
+    const float ys[2] = {APP_RHYTHM_CY + dir_y * r0, APP_RHYTHM_CY + dir_y * r1};
+    for (int k = 0; k < 2; ++k) {
+        if (xs[k] - margin < *bx1) {
+            *bx1 = xs[k] - margin;
+        }
+        if (xs[k] + margin > *bx2) {
+            *bx2 = xs[k] + margin;
+        }
+        if (ys[k] - margin < *by1) {
+            *by1 = ys[k] - margin;
+        }
+        if (ys[k] + margin > *by2) {
+            *by2 = ys[k] + margin;
+        }
+    }
+}
+
+/* Recomputes one group of the bar ring and dirties just the box its changed
+ * bars (old and new ink) cover. A tick then presents one small bar clip plus
+ * the arc head clip instead of a whole half ring split into three, which is
+ * what keeps the player page near the game page's frame rate. */
+static void sticks_update_group(struct app_rhythm *state, int group)
+{
+    const int first = k_stick_group_first[group];
+    const int last = k_stick_group_last[group];
+    bool changed = false;
+    float bx1 = (float)APP_RHYTHM_FIELD_W;
+    float by1 = (float)APP_RHYTHM_FIELD_H;
+    float bx2 = 0.0f;
+    float by2 = 0.0f;
+    for (int i = first; i < last; ++i) {
+        const float len = stick_target_len(state, i);
+        const float old = state->stick_len[i];
+        if (fabsf(len - old) >= 0.35f) {
+            const float reach = (len > old ? len : old) + APP_RHYTHM_STICK_GROW_PAD;
+            stick_bounds_add(i, reach, &bx1, &by1, &bx2, &by2);
+            state->stick_len[i] = len;
+            changed = true;
+        }
+    }
+    if (changed) {
+        invalidate(state, bounds_rect(bx1, by1, bx2, by2));
+    }
+    state->stick_group = (uint8_t)((group + 1) % APP_RHYTHM_STICK_GROUPS);
+}
+
+/* Polls the player, applies a pending volume, dirties whatever the page now shows
+ * differently from what it last painted, and switches pages when a swipe asked for
+ * it. */
+static void player_sync(struct app_rhythm *state, int64_t now_us, float dt)
+{
+    media_refresh(state, now_us);
+
+    if (state->volume_pending >= 0 &&
+        now_us - state->volume_us >= APP_RHYTHM_VOLUME_APPLY_US) {
+        if (state->player && state->player->set_volume) {
+            state->player->set_volume(state->volume_pending);
+        }
+        state->media.volume = (uint8_t)state->volume_pending;
+        state->volume_pending = -1;
+        state->volume_us = now_us;
+    }
+
+    const app_rhythm_media_t *media = &state->media;
+    /* The page that is off screen still tracks what it would show, so turning to it
+     * needs no second pass: the switch repaints all of it anyway. */
+    const bool shown = state->page_drawn;
+    const float previous = state->progress;
+    gsp_rect_t progress_rect = {0};
+    float target = 0.0f;
+    if (media->duration_ms > 0) {
+        target = (float)media_position_ms(state, now_us) / (float)media->duration_ms;
+        target = target > 1.0f ? 1.0f : (target < 0.0f ? 0.0f : target);
+    }
+    float progress = previous;
+    if (media->duration_ms == 0) {
+        progress = 0.0f;
+        state->progress_synced = false;
+        state->progress_seeking = false;
+    } else if (!state->progress_synced) {
+        /* First reading: start exactly where the phone says. */
+        progress = target;
+        state->progress_synced = true;
+        state->progress_seeking = false;
+    } else if (!media->playing) {
+        /* Paused: the stored position is the truth and stops moving. */
+        progress = target;
+        state->progress_seeking = false;
+    } else {
+        /* The phone reports position in coarse, delayed samples. Let the arc
+         * advance on the local tick clock at a steady rate and use the sample
+         * only for a gentle rate trim: a small dead band absorbs AVRCP jitter
+         * instead of stalling the head, and the ±3% clamp removes the visible
+         * one-hertz surge. A large offset is a seek and eases there at a
+         * capped step per tick below, so the rim is never dirtied in one big
+         * fragmented patch. */
+        const float base_step = dt * 1000.0f / (float)media->duration_ms;
+        const float nominal = previous + base_step;
+        const float err_ms = (target - nominal) * (float)media->duration_ms;
+        float p = nominal;
+        if (state->progress_seeking || fabsf(err_ms) > APP_RHYTHM_PROGRESS_SEEK_MS) {
+            if (!state->progress_seeking) {
+                ESP_LOGI(TAG, "progress seek %.3f -> %.3f (%d ms off)", previous, target,
+                         (int)err_ms);
+            }
+            state->progress_seeking = true;
+            p = target;
+        } else if (fabsf(err_ms) > APP_RHYTHM_PROGRESS_DEADBAND_MS) {
+            float rate = err_ms * 0.001f / APP_RHYTHM_PROGRESS_CORRECT_S;
+            if (rate > APP_RHYTHM_PROGRESS_RATE_MAX) {
+                rate = APP_RHYTHM_PROGRESS_RATE_MAX;
+            } else if (rate < -APP_RHYTHM_PROGRESS_RATE_MAX) {
+                rate = -APP_RHYTHM_PROGRESS_RATE_MAX;
+            }
+            p = previous + base_step * (1.0f + rate);
+        }
+        progress = p > 1.0f ? 1.0f : (p < 0.0f ? 0.0f : p);
+    }
+    /* Ease large moves (seek, track change, pause jump) so each tick dirties a
+     * narrow arc slice; the rim is erased progressively instead of through one
+     * oversized or many-rectangle invalidation. */
+    if (state->progress_synced && fabsf(progress - previous) > APP_RHYTHM_PROGRESS_SEEK_STEP) {
+        progress = previous +
+                   (progress > previous ? APP_RHYTHM_PROGRESS_SEEK_STEP
+                                        : -APP_RHYTHM_PROGRESS_SEEK_STEP);
+    }
+    if (state->progress_seeking && fabsf(progress - target) <= 1e-5f) {
+        state->progress_seeking = false;
+    }
+    if (!shown) {
+        /* The page is off screen; track the fill so turning to it paints the
+         * current position without a second poll. */
+        state->progress = progress;
+    } else if (fabsf(progress - previous) >= APP_RHYTHM_PROGRESS_STEP) {
+        state->progress = progress;
+        progress_queue_change(state, previous, progress, &progress_rect);
+        const bool was_full = previous >= 0.9995f;
+        const bool is_full = progress >= 0.9995f;
+        if (was_full != is_full) {
+            /* A full ring is painted without the anti-aliased cut at twelve
+             * o'clock, so that seam changes when the fill crosses either way. */
+            progress_rect = rect_union(progress_rect, arc_span_rect(0.0f, 0.004f));
+        }
+    }
+    const uint32_t key = cover_key(media);
+    if (key != state->cover_track) {
+        state->cover_track = key;
+        if (shown) {
+            invalidate(state, wash_bounds());
+        }
+    }
+    char time_text[24];
+    const uint32_t pos_ms = media->duration_ms > 0
+                                ? media_position_ms(state, now_us)
+                                : media->position_ms;
+    uint32_t pos_s = pos_ms / 1000u;
+    uint32_t dur_s = media->duration_ms / 1000u;
+    if (pos_s > 5999u) {
+        pos_s = 5999u;
+    }
+    if (dur_s > 5999u) {
+        dur_s = 5999u;
+    }
+    snprintf(time_text, sizeof(time_text), "%u:%02u / %u:%02u", (unsigned)(pos_s / 60u),
+             (unsigned)(pos_s % 60u), (unsigned)(dur_s / 60u), (unsigned)(dur_s % 60u));
+    if (strcmp(time_text, state->time_drawn) != 0) {
+        strcpy(state->time_drawn, time_text);
+        if (shown) {
+            invalidate(state, time_bounds());
+        }
+    }
+    const char *status =
+        !media->connected ? "请连接蓝牙" : (media->playing ? "蓝牙播放中" : "已暂停");
+    sync_text_line(state, &state->line_status, state->status_shown, sizeof(state->status_shown),
+                   status, APP_RHYTHM_STATUS_PX, APP_RHYTHM_STATUS_MAX_W, APP_RHYTHM_STATUS_Y,
+                   shown);
+    sync_scroll_line(state, &state->line_title, state->title_shown, sizeof(state->title_shown),
+                     media->title, APP_RHYTHM_TITLE_PX, APP_RHYTHM_TITLE_MAX_W,
+                     APP_RHYTHM_TITLE_Y, shown, &state->title_scrollable, &state->title_scroll,
+                     &state->title_pause, &state->title_offset_drawn);
+    sync_scroll_line(state, &state->line_artist, state->artist_shown, sizeof(state->artist_shown),
+                     media->artist, APP_RHYTHM_ARTIST_PX, APP_RHYTHM_ARTIST_MAX_W,
+                     APP_RHYTHM_ARTIST_Y, shown, &state->artist_scrollable, &state->artist_scroll,
+                     &state->artist_pause, &state->artist_offset_drawn);
+    update_scroll_line(state, &state->line_title, app_rhythm_text_height(APP_RHYTHM_TITLE_PX),
+                       state->title_scrollable, &state->title_scroll, &state->title_pause,
+                       &state->title_offset_drawn, APP_RHYTHM_TITLE_MAX_W, APP_RHYTHM_TITLE_Y,
+                       shown, dt);
+    update_scroll_line(state, &state->line_artist, app_rhythm_text_height(APP_RHYTHM_ARTIST_PX),
+                       state->artist_scrollable, &state->artist_scroll, &state->artist_pause,
+                       &state->artist_offset_drawn, APP_RHYTHM_ARTIST_MAX_W,
+                       APP_RHYTHM_ARTIST_Y, shown, dt);
+    const uint32_t cover_gen = __atomic_load_n(&state->cover_gen, __ATOMIC_ACQUIRE);
+    if (cover_gen != state->cover_gen_seen) {
+        state->cover_gen_seen = cover_gen;
+        if (shown) {
+            invalidate(state, cover_bounds());
+        }
+    }
+    if (media->playing != state->playing_drawn) {
+        state->playing_drawn = media->playing;
+        if (shown) {
+            invalidate(state, play_button_rect());
+        }
+    }
+    if (state->btn_lit != state->btn_lit_drawn) {
+        const int previous = state->btn_lit_drawn;
+        state->btn_lit_drawn = state->btn_lit;
+        if (shown && (previous >= 0 || state->btn_lit >= 0)) {
+            invalidate(state, play_button_rect());
+        }
+    }
+    if (media->volume != state->volume_drawn) {
+        state->volume_drawn = media->volume;
+        if (state->card_drawn) {
+            invalidate(state, slider_rect());
+        }
+    }
+    if (state->card_open != state->card_drawn) {
+        state->card_drawn = state->card_open;
+        state->volume_drawn = media->volume;
+        invalidate(state, card_rect());
+    }
+
+    if (state->page_player != state->page_drawn) {
+        const bool to_player = state->page_player;
+        state->page_drawn = to_player;
+        progress_reset_damage(state);
+        progress_rect = (gsp_rect_t) {0};
+        const bool had_card = state->card_open;
+        if (had_card) {
+            state->card_open = false;
+            state->card_drawn = false;
+        }
+        if (to_player) {
+            /* The ball is the game's: it has to go before the controls arrive. */
+            invalidate(state, ball_bounds(state->draw.ball_x, state->draw.ball_y));
+            sticks_fill_all(state);
+            invalidate(state, player_widget_rect());
+            invalidate(state, arc_ring_rect());
+            invalidate(state, time_bounds());
+        } else {
+            invalidate(state, player_widget_rect());
+            invalidate(state, arc_ring_rect());
+            invalidate(state, time_bounds());
+            invalidate(state, ball_bounds(state->draw.ball_x, state->draw.ball_y));
+        }
+        /* The comb and the live rim arc belong to the game page, so their area
+         * changes with the page whether or not the audio is moving them. */
+        invalidate(state, needle_bounds(&state->draw));
+        if (had_card) {
+            invalidate(state, card_rect());
+        }
+        ESP_LOGI(TAG, "page %s", to_player ? "player" : "game");
+    }
+    if (shown) {
+        progress_flush_damage(state, progress_rect);
+    }
+}
+
 static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
 {
     struct app_rhythm *state = ctx;
+    if (state->shake_pending) {
+        state->shake_pending = false;
+        if (state->media.connected && state->player && state->player->next) {
+            state->player->next();
+            ESP_LOGI(TAG, "transport next (shake)");
+        }
+    }
     /* The timer runs on the render task, which can miss periods while a frame is
      * being presented. Integrating the nominal period would then move the ball
      * slower than the surface it is standing on, so take the real interval. */
@@ -666,9 +2410,9 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
     state->last_tick_us = now_us;
     /* The producer may return false without filling the buffer, so zero it. */
     float bands[APP_RHYTHM_BANDS] = {0};
-    const bool active = state->spectrum ? state->spectrum(bands, APP_RHYTHM_BANDS,
-                                                          state->spectrum_ctx)
-                                        : false;
+    bool active = state->spectrum ? state->spectrum(bands, APP_RHYTHM_BANDS,
+                                                    state->spectrum_ctx)
+                                  : false;
     const app_rhythm_spectrum_t spectrum = {
         .bands = bands,
         .count = APP_RHYTHM_BANDS,
@@ -692,6 +2436,9 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
     }
     app_rhythm_model_step(&state->model, dt);
     memcpy(&state->draw, &state->model, sizeof(state->draw));
+    if (state->page_drawn) {
+        sticks_update_group(state, state->stick_group);
+    }
 
     /* The flash is lit ink like the needles, so it dirties the same rectangle. */
     const bool flash_moved = state->model.flash != state->flash_drawn;
@@ -721,33 +2468,45 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
     state->damage_next = (state->damage_next + 1) % APP_RHYTHM_DAMAGE_FRAMES;
 
     if (state->pending_valid) {
-        /* A request the renderer refused outright; it still owes a repaint. */
-        needle = rect_union(needle, state->pending_rect);
-        needles_moved = true;
+        /* A request the renderer refused outright; it still owes a repaint, and it
+         * may belong to either page, so it is submitted on its own instead of being
+         * folded into the fan's rectangle. */
+        const gsp_rect_t pending = state->pending_rect;
         state->pending_valid = false;
+        invalidate(state, pending);
     }
 
     /* A present costs ~9 ms whatever its area, while drawing costs ~0.5 us per
      * pixel, so merging two regions is worth it as long as the union wastes less
      * than that. While the ball is over the fan the waste is small; when it flies
-     * to the middle, two presents are cheaper than one big repaint. */
-    if (needles_moved) {
-        const gsp_rect_t both = rect_union(needle, ball_union);
-        const int32_t both_px =
-            (int32_t)(both.x2 - both.x1) * (int32_t)(both.y2 - both.y1);
-        const int32_t used_px =
-            (int32_t)(needle.x2 - needle.x1) * (int32_t)(needle.y2 - needle.y1) +
-            (int32_t)(ball_union.x2 - ball_union.x1) *
-                (int32_t)(ball_union.y2 - ball_union.y1);
-        if (both_px - used_px <= APP_RHYTHM_MERGE_WASTE_PX) {
-            invalidate(state, both);
+     * to the middle, two presents are cheaper than one big repaint.
+     *
+     * The player page draws neither the comb nor the arc: its own rhythm disc is
+     * the only thing that moves there, and player_sync dirties that. The model still
+     * steps while that page is up, which is how the game page finds the ball where
+     * it would have got to. */
+    if (!state->page_drawn) {
+        if (needles_moved) {
+            const gsp_rect_t both = rect_union(needle, ball_union);
+            const int32_t both_px =
+                (int32_t)(both.x2 - both.x1) * (int32_t)(both.y2 - both.y1);
+            const int32_t used_px =
+                (int32_t)(needle.x2 - needle.x1) * (int32_t)(needle.y2 - needle.y1) +
+                (int32_t)(ball_union.x2 - ball_union.x1) *
+                    (int32_t)(ball_union.y2 - ball_union.y1);
+            if (both_px - used_px <= APP_RHYTHM_MERGE_WASTE_PX) {
+                invalidate(state, both);
+            } else {
+                invalidate(state, needle);
+                invalidate(state, ball_union);
+            }
         } else {
-            invalidate(state, needle);
             invalidate(state, ball_union);
         }
-    } else {
-        invalidate(state, ball_union);
     }
+    /* The page's own controls are never merged with the field: they sit inside the
+     * bowl, so a union would repaint the whole interior for nothing. */
+    player_sync(state, now_us, dt);
 }
 
 esp_gsp_err_t app_rhythm_create(esp_gsp_handle_t ui, app_rhythm_spectrum_fn spectrum,
@@ -764,9 +2523,23 @@ esp_gsp_err_t app_rhythm_create(esp_gsp_handle_t ui, app_rhythm_spectrum_fn spec
     state->ui = ui;
     state->spectrum = spectrum;
     state->spectrum_ctx = spectrum_ctx;
+    state->btn_lit = -1;
+    state->btn_lit_drawn = -1;
+    state->volume_pending = -1;
+    (void)app_rhythm_text_init();
+    state->cover_lock = xSemaphoreCreateMutex();
+    if (state->cover_lock != NULL) {
+        state->cover_pixels = heap_caps_malloc((size_t)APP_RHYTHM_COVER_SIZE *
+                                                   APP_RHYTHM_COVER_SIZE * sizeof(uint16_t),
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (state->cover_pixels == NULL) {
+            ESP_LOGW(TAG, "no PSRAM for album art; gradient cover stays");
+        }
+    }
     app_rhythm_model_init(&state->model);
     state->arc_drawn = state->model.arc_deg;
     memcpy(&state->draw, &state->model, sizeof(state->draw));
+    sticks_fill_all(state);
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         state->radius_cache[i] = state->model.radius[i];
     }
@@ -782,8 +2555,55 @@ esp_gsp_err_t app_rhythm_create(esp_gsp_handle_t ui, app_rhythm_spectrum_fn spec
         free(state);
         return err;
     }
+    /* A board with no touch panel simply never calls this back, which is the same
+     * device as one whose glass is dead: the field still plays. */
+    const esp_gsp_err_t touch_err = esp_gsp_set_pointer_observer(ui, pointer_observer, state);
+    if (touch_err != ESP_GSP_OK) {
+        ESP_LOGW(TAG, "transport is inert, no pointer observer (%d)", (int)touch_err);
+    }
     *out_handle = state;
     ESP_LOGI(TAG, "ball field ready (%d bands)", APP_RHYTHM_BANDS);
+    return ESP_GSP_OK;
+}
+
+esp_gsp_err_t app_rhythm_set_player(app_rhythm_handle_t handle,
+                                   const app_rhythm_player_t *player)
+{
+    if (!handle) {
+        return ESP_GSP_ERR_INVALID_ARG;
+    }
+    handle->player = player;
+    /* The next poll picks the player up immediately instead of after the usual
+     * interval, so a caller that attaches late does not wait. */
+    handle->media_poll_us = 0;
+    return ESP_GSP_OK;
+}
+
+void app_rhythm_shake(app_rhythm_handle_t handle)
+{
+    if (handle != NULL) {
+        handle->shake_pending = true;
+    }
+}
+
+esp_err_t app_rhythm_set_cover(app_rhythm_handle_t handle, uint32_t track_id,
+                               const uint16_t *rgb565, int size)
+{
+    if (handle == NULL || rgb565 == NULL || size != APP_RHYTHM_COVER_SIZE) {
+        return ESP_GSP_ERR_INVALID_ARG;
+    }
+    if (handle->cover_lock == NULL || handle->cover_pixels == NULL) {
+        return ESP_GSP_ERR_NO_MEM;
+    }
+    if (xSemaphoreTake(handle->cover_lock, pdMS_TO_TICKS(200)) != pdTRUE) {
+        return ESP_GSP_ERR_TIMEOUT;
+    }
+    memcpy(handle->cover_pixels, rgb565,
+           (size_t)size * (size_t)size * sizeof(uint16_t));
+    handle->cover_id = track_id;
+    __atomic_add_fetch(&handle->cover_gen, 1u, __ATOMIC_RELEASE);
+    xSemaphoreGive(handle->cover_lock);
+    ESP_LOGI(TAG, "cover published for track %08lx", (unsigned long)track_id);
     return ESP_GSP_OK;
 }
 
@@ -835,6 +2655,15 @@ esp_gsp_err_t app_rhythm_destroy(app_rhythm_handle_t *handle)
      * for the render queue before releasing its context. */
     (void)esp_gsp_canvas_stop(state->ui, GSP_RHYTHM_BIND_FIELD);
     (void)esp_gsp_flush(state->ui, 250);
+    app_rhythm_text_free(&state->line_status);
+    app_rhythm_text_free(&state->line_title);
+    app_rhythm_text_free(&state->line_artist);
+    if (state->cover_pixels != NULL) {
+        heap_caps_free(state->cover_pixels);
+    }
+    if (state->cover_lock != NULL) {
+        vSemaphoreDelete(state->cover_lock);
+    }
     free(state);
     *handle = NULL;
     return ESP_GSP_OK;

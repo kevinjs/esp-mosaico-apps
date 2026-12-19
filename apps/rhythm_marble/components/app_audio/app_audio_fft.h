@@ -13,6 +13,11 @@
 /** Creates the window, twiddle and band tables. Safe to call twice. */
 esp_err_t app_audio_fft_init(void);
 
+/** Rebuilds the band edges for a new source sample rate.
+ * Called from the feed task after the codec reopens; a window computed during
+ * the swap may use mixed edges, which is invisible at 15 ms per window. */
+void app_audio_fft_set_rate(int sample_rate);
+
 /** Copies mono samples into the spectrum queue without blocking. */
 void app_audio_fft_push(const int16_t *samples, int count);
 

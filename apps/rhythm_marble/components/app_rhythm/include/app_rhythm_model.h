@@ -22,7 +22,11 @@ extern "C" {
  * inside its inner edge. The needles hang from a rail a few pixels inside it and
  * span 60 degrees around the fan's centre, which starts at the bottom of the panel
  * and follows the device from there.
- * CY +/- BOWL_R = 12..468, inside the 480 px canvas. */
+ *
+ * The bowl is centred on the panel and inscribed in it: CY +/- BOWL_R = 12..468,
+ * inside the round cell's 480 px. The player page has its own controls inside the
+ * same rings, so the game page keeps the full-size bowl it had before the player
+ * existed. */
 #define APP_RHYTHM_CX 240.0f
 #define APP_RHYTHM_CY 240.0f
 #define APP_RHYTHM_BOWL_R 228.0f

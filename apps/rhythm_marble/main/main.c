@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <math.h>
+#include <string.h>
 
 #include "app_audio.h"
+#include "app_bt_audio.h"
+#include "app_bt_media.h"
 #include "app_config.h"
+#include "app_cover.h"
 #include "app_display.h"
 #include "app_rhythm.h"
 #include "bsp/esp_mosaico.h"
@@ -34,10 +38,36 @@ static const char *TAG = "rhythm_marble";
 
 static volatile float s_tilt_deg;
 static volatile bool s_tilt_valid;
+static volatile app_rhythm_handle_t s_shake_target;
+
+/* Shake-to-next: bsp_imu_get_accel reports g including gravity. Subtracting a
+ * slow low-pass copy of the vector leaves linear acceleration, so a shake shows
+ * up as |a - gravity| peaks whichever way the device is held. Requiring the raw
+ * magnitude to alternate between > 1.7 g and < 0.45 g missed real hand shakes,
+ * whose trough rarely drops near free fall. Two peaks, each counted only after
+ * the signal has fallen back, inside 1.2 s skip one track: a light back-and-forth
+ * shake is enough, while a single lift, tilt or knock still gives only one bump.
+ * A cooldown keeps one shake from skipping several. */
+#define SHAKE_GRAVITY_ALPHA 0.06f /* ~0.3 s at 50 Hz: follows tilt, not a shake */
+#define SHAKE_PEAK_G 0.55f
+#define SHAKE_RELEASE_G 0.22f
+#define SHAKE_MIN_GAP_US 130000 /* two swings cannot peak faster than ~7 Hz */
+#define SHAKE_WINDOW_US 1200000
+#define SHAKE_PEAKS 2
+#define SHAKE_COOLDOWN_US 2000000
 
 static void tilt_task(void *arg)
 {
     (void)arg;
+    float gravity_x = 0.0f;
+    float gravity_y = 0.0f;
+    float gravity_z = 1.0f;
+    bool gravity_primed = false;
+    int shake_peaks = 0;
+    int64_t shake_start_us = 0;
+    int64_t last_peak_us = 0;
+    bool shake_above = false;
+    int64_t cooldown_until_us = esp_timer_get_time() + 3000000;
     for (;;) {
         float ax = 0.0f;
         float ay = 0.0f;
@@ -58,6 +88,48 @@ static void tilt_task(void *arg)
             } else {
                 s_tilt_valid = false;
             }
+
+            if (!gravity_primed) {
+                gravity_x = ax;
+                gravity_y = ay;
+                gravity_z = az;
+                gravity_primed = true;
+            } else {
+                gravity_x += (ax - gravity_x) * SHAKE_GRAVITY_ALPHA;
+                gravity_y += (ay - gravity_y) * SHAKE_GRAVITY_ALPHA;
+                gravity_z += (az - gravity_z) * SHAKE_GRAVITY_ALPHA;
+            }
+            const float lx = ax - gravity_x;
+            const float ly = ay - gravity_y;
+            const float lz = az - gravity_z;
+            const float swing = sqrtf(lx * lx + ly * ly + lz * lz);
+
+            const int64_t now = esp_timer_get_time();
+            if (swing <= SHAKE_RELEASE_G) {
+                shake_above = false;
+            } else if (swing >= SHAKE_PEAK_G && !shake_above) {
+                shake_above = true;
+                if (now >= cooldown_until_us && now - last_peak_us >= SHAKE_MIN_GAP_US) {
+                    last_peak_us = now;
+                    if (shake_peaks == 0 || now - shake_start_us > SHAKE_WINDOW_US) {
+                        shake_peaks = 0;
+                        shake_start_us = now;
+                    }
+                    ++shake_peaks;
+                    if (shake_peaks == 1) {
+                        ESP_LOGI(TAG, "shake gesture (peak %.2f g)", swing);
+                    }
+                    if (shake_peaks >= SHAKE_PEAKS) {
+                        shake_peaks = 0;
+                        cooldown_until_us = now + SHAKE_COOLDOWN_US;
+                        app_rhythm_handle_t rhythm = s_shake_target;
+                        if (rhythm != NULL) {
+                            app_rhythm_shake(rhythm);
+                            ESP_LOGI(TAG, "shake detected (%.2f g)", swing);
+                        }
+                    }
+                }
+            }
         } else {
             s_tilt_valid = false;
         }
@@ -75,11 +147,131 @@ static bool tilt_angle(float *angle_deg, void *ctx)
     return true;
 }
 
+/* Copy a UTF-8 substring without splitting a multi-byte character. */
+static void copy_utf8(char *dst, size_t cap, const char *src, size_t len)
+{
+    if (cap == 0) {
+        return;
+    }
+    size_t in = 0;
+    size_t out = 0;
+    while (in < len && src[in] != '\0') {
+        const unsigned char c = (unsigned char)src[in];
+        size_t step = 1;
+        if ((c & 0xE0u) == 0xC0u) {
+            step = 2;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            step = 3;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            step = 4;
+        }
+        if (in + step > len || out + step >= cap) {
+            break;
+        }
+        memcpy(dst + out, src + in, step);
+        in += step;
+        out += step;
+    }
+    dst[out] = '\0';
+}
+
+/* The phone sometimes packs "title — artist" into the artist attribute while the
+ * title attribute carries scrolling lyrics. Splitting on the em dash / hyphen
+ * gives the page a stable title and artist; without one, the raw fields are used. */
+static void media_text(const app_bt_media_t *media, char *title, char *artist)
+{
+    title[0] = '\0';
+    artist[0] = '\0';
+    const char *sep = strstr(media->artist, " — ");
+    size_t sep_len = 5;
+    if (sep == NULL) {
+        sep = strstr(media->artist, " - ");
+        sep_len = 3;
+    }
+    if (sep != NULL && sep != media->artist) {
+        copy_utf8(title, APP_RHYTHM_TEXT_BYTES, media->artist, (size_t)(sep - media->artist));
+        const char *rest = sep + sep_len;
+        copy_utf8(artist, APP_RHYTHM_TEXT_BYTES, rest, strlen(rest));
+    } else {
+        copy_utf8(title, APP_RHYTHM_TEXT_BYTES, media->title, strlen(media->title));
+        copy_utf8(artist, APP_RHYTHM_TEXT_BYTES, media->artist, strlen(media->artist));
+        /* Some senders pack "Title — Artist" into the title attribute while the
+         * artist attribute already holds the artist alone. Strip the suffix so
+         * the display and the cover lookup both see the clean title. */
+        const char *tsep = strstr(title, " — ");
+        if (tsep != NULL && tsep != title) {
+            copy_utf8(title, APP_RHYTHM_TEXT_BYTES, title, (size_t)(tsep - title));
+            if (artist[0] == '\0') {
+                const char *rest = tsep + 5;
+                copy_utf8(artist, APP_RHYTHM_TEXT_BYTES, rest, strlen(rest));
+            }
+        }
+    }
+}
+
+static uint32_t track_id_of(const char *title, const char *artist)
+{
+    if (!title[0] && !artist[0]) {
+        return 0;
+    }
+    uint32_t hash = 2166136261u;
+    for (const char *p = title; *p; ++p) {
+        hash = (hash ^ (uint8_t)*p) * 16777619u;
+    }
+    for (const char *p = artist; *p; ++p) {
+        hash = (hash ^ (uint8_t)*p) * 16777619u;
+    }
+    return hash ? hash : 1u;
+}
+
+static bool player_read(app_rhythm_media_t *out)
+{
+    app_bt_media_t media;
+    if (app_bt_media_read(&media) != ESP_OK) {
+        return false;
+    }
+    char title[APP_RHYTHM_TEXT_BYTES];
+    char artist[APP_RHYTHM_TEXT_BYTES];
+    media_text(&media, title, artist);
+    *out = (app_rhythm_media_t) {
+        .connected = media.connected,
+        .playing = media.playing,
+        .duration_ms = media.duration_ms,
+        .position_ms = media.position_ms,
+        .position_us = media.position_us,
+        .volume = media.volume,
+        .track_id = track_id_of(title, artist),
+    };
+    memcpy(out->title, title, sizeof(out->title));
+    memcpy(out->artist, artist, sizeof(out->artist));
+    if (media.connected && title[0] != '\0') {
+        app_cover_notify(out->track_id, title, artist);
+    }
+    return true;
+}
+
+static const app_rhythm_player_t player = {
+    .read = player_read,
+    .prev = app_bt_media_prev,
+    .toggle = app_bt_media_toggle,
+    .next = app_bt_media_next,
+    .set_volume = app_bt_media_set_volume,
+};
+
 /* The composition root retains owned handles, never controller internals. */
 static struct {
     esp_gsp_handle_t ui;
     app_rhythm_handle_t rhythm;
 } application;
+
+static void cover_ready(uint32_t track_id, const uint16_t *rgb565, int size, void *ctx)
+{
+    (void)ctx;
+    app_rhythm_handle_t rhythm = application.rhythm;
+    if (rhythm != NULL) {
+        (void)app_rhythm_set_cover(rhythm, track_id, rgb565, size);
+    }
+}
 
 void app_main(void)
 {
@@ -120,17 +312,41 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_gsp_esp_lcd_start(&config, &display, &application.ui));
     ESP_ERROR_CHECK(iris_screen_mirror_attach(application.ui));
 
-    /* Audio starts first so the first rendered frames already carry spectrum.
-     * A silent device still shows the bowl and the bouncing ball. */
+    /* Audio starts first so the first rendered frames already carry spectrum
+     * once a phone streams. Without Bluetooth the device stays silent. */
     const esp_err_t audio_err = app_audio_start();
     if (audio_err != ESP_OK) {
         ESP_LOGE(TAG, "Audio unavailable (0x%x); field runs silent", audio_err);
     }
+    /* The phone is the only audio source: the player page asks for a Bluetooth
+     * connection until one streams. The stack brings itself up on its own
+     * task, so the first frames are not delayed by the radio. */
+    if (app_bt_audio_start() != ESP_OK) {
+        ESP_LOGW(TAG, "Bluetooth audio unavailable; the device stays silent");
+    }
+    ESP_LOGI(TAG, "composition: bluetooth task up");
+
+    /* The field comes before the sensor: everything the screen needs is local,
+     * so a sensor transaction that stalls on the shared I2C bus must never keep
+     * the panel blank. */
+    ESP_ERROR_CHECK_WITHOUT_ABORT(
+        app_rhythm_create(application.ui, app_audio_spectrum, NULL, &application.rhythm));
+    if (application.rhythm) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(app_rhythm_set_player(application.rhythm, &player));
+        s_shake_target = application.rhythm;
+        if (app_cover_start(cover_ready, NULL) != ESP_OK) {
+            ESP_LOGW(TAG, "album art unavailable; gradient cover stays");
+        }
+    }
+    ESP_LOGI(TAG, "composition: field up");
+
     /* The IMU is optional: without it the fan simply stays where it started. */
     const bsp_imu_config_t imu_config = BSP_IMU_CONFIG_DEFAULT();
     esp_err_t imu_err = bsp_imu_init();
+    ESP_LOGI(TAG, "composition: imu init (%s)", esp_err_to_name(imu_err));
     if (imu_err == ESP_OK) {
         imu_err = bsp_imu_start(&imu_config);
+        ESP_LOGI(TAG, "composition: imu start (%s)", esp_err_to_name(imu_err));
     }
     if (imu_err != ESP_OK) {
         ESP_LOGW(TAG, "IMU unavailable (%s); the fan will not follow the device",
@@ -140,8 +356,6 @@ void app_main(void)
         ESP_LOGW(TAG, "tilt task unavailable; the fan will not follow the device");
         imu_err = ESP_ERR_NO_MEM;
     }
-    ESP_ERROR_CHECK_WITHOUT_ABORT(
-        app_rhythm_create(application.ui, app_audio_spectrum, NULL, &application.rhythm));
     if (imu_err == ESP_OK && application.rhythm) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(app_rhythm_set_tilt(application.rhythm, tilt_angle, NULL));
     }

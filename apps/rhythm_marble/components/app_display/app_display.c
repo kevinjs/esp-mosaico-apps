@@ -84,6 +84,13 @@ esp_err_t app_display_init(esp_gsp_esp_lcd_config_t *out_config)
         .x_pixels = 4,
         .width_pixels = 4,
     };
+    /* FreeType renders song titles from the render tick; the autofitter keeps
+     * AF_GlyphHintsRec on the stack, which does not fit the 12 KiB default.
+     * The stack lives in PSRAM so the ~24 KiB stays available as internal DMA
+     * RAM for the Wi-Fi driver behind the album-art lookup. */
+    config.task_stack_size = 24576;
+    config.task_stack_size_freetype = 24576;
+    config.task_stack_psram = true;
     ESP_RETURN_ON_ERROR(board_display_init(&config.display), TAG, "display initialization");
     ESP_RETURN_ON_ERROR(board_touch_init(&config.touch), TAG, "touch initialization");
     *out_config = config;

@@ -22,6 +22,33 @@ typedef bool (*app_rhythm_tilt_fn)(float *angle_deg, void *ctx);
 
 typedef struct app_rhythm *app_rhythm_handle_t;
 
+/** Room for one display line (UTF-8, as the phone sent it). */
+#define APP_RHYTHM_TEXT_BYTES 64
+
+/** Playback state the transport strip draws. The field owns this shape so the
+ * renderer never has to know what is playing music. */
+typedef struct {
+    bool connected;   /*!< A phone is linked; the strip dims its transport row when not */
+    bool playing;
+    uint32_t duration_ms;
+    uint32_t position_ms;  /*!< Sample taken at position_us */
+    int64_t position_us;   /*!< esp_timer time position_ms was sampled; 0 when unknown */
+    uint8_t volume;        /*!< Output volume, percent */
+    uint32_t track_id;     /*!< Changes when the track does; the cover palette follows it */
+    char title[APP_RHYTHM_TEXT_BYTES];  /*!< Cleaned track title for the player page */
+    char artist[APP_RHYTHM_TEXT_BYTES]; /*!< Cleaned artist name for the player page */
+} app_rhythm_media_t;
+
+/** What the strip can ask for. Every member may be NULL, which leaves that control
+ * inert; the strip still draws. */
+typedef struct {
+    bool (*read)(app_rhythm_media_t *out);
+    void (*prev)(void);
+    void (*toggle)(void);
+    void (*next)(void);
+    void (*set_volume)(int percent);
+} app_rhythm_player_t;
+
 /** Observable state for the composition root and diagnostics. */
 typedef struct {
     uint32_t bounces;
@@ -43,6 +70,27 @@ esp_gsp_err_t app_rhythm_create(esp_gsp_handle_t ui, app_rhythm_spectrum_fn spec
  * so a device with no IMU still plays. tilt and tilt_ctx are retained. */
 esp_gsp_err_t app_rhythm_set_tilt(app_rhythm_handle_t handle, app_rhythm_tilt_fn tilt,
                                   void *tilt_ctx);
+
+/** Attaches the playback source and the commands the strip sends. Retained by
+ * reference for the lifetime of the handle, so the struct must stay alive; without
+ * one the strip draws an idle transport and does nothing when touched. */
+esp_gsp_err_t app_rhythm_set_player(app_rhythm_handle_t handle,
+                                   const app_rhythm_player_t *player);
+
+/** Reports a shake gesture from the accelerometer task. The next tick asks the
+ * player for the next track; safe from any task. */
+void app_rhythm_shake(app_rhythm_handle_t handle);
+
+/** Size (width and height) of the square RGB565 cover art the player draws in
+ * the centre of the disc. */
+#define APP_RHYTHM_COVER_SIZE 154
+
+/** Publishes decoded album art for `track_id`. `rgb565` holds size*size pixels
+ * in the same RGB565 layout as the canvas; safe from any task. The renderer
+ * copies it into PSRAM and only shows it while that track is current; a later
+ * track without art falls back to the generated gradient disc. */
+esp_err_t app_rhythm_set_cover(app_rhythm_handle_t handle, uint32_t track_id,
+                               const uint16_t *rgb565, int size);
 
 /** Copies the current snapshot; safe from any task. */
 esp_gsp_err_t app_rhythm_read(app_rhythm_handle_t handle, app_rhythm_snapshot_t *out);
