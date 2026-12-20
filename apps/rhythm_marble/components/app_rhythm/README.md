@@ -187,6 +187,45 @@ An earlier version built the rim from 47 capsules spanning the fan only and conn
 the needle *tips* with a polyline, which turned the arc into a moving zigzag; the ring
 never depends on the band values now.
 
+## Player page
+
+The second page (reached by a horizontal swipe) keeps the outer progress ring and
+places the cover disc in the centre. Around the cover it draws three neon polar
+strings instead of a bar ring. Each string is a closed curve
+
+`r(theta) = 116 + amplitude * (0.62*sin(n1*theta + p1) + 0.38*sin(n2*theta + p2))`
+
+with coprime harmonics so it closes on itself: the main string uses (3, 5) in
+cyan with a white core, the companion (4, 7) in violet, and the treble string
+(6, 9) in pink. The amplitude follows the mean band energy of one third of the
+spectrum — low (bands 0..10), mid (11..27), high (28..47) — through a
+fast-attack (45 ms) / slow-release (320 ms) envelope that returns to zero when the
+producer has no audio, while an amplitude floor of 0.035 keeps the ring breathing
+at rest. Phases advance on the tick clock and speed up by up to 50% with energy.
+The glow is a 9-tap radial profile added over the backdrop; a precomputed 280x280
+polar lookup (radius in 1/16 px, angle at 16 steps per degree) keeps the per-frame
+pass free of `sqrt` and `atan2`. Each tick freezes the curve at 4 samples per
+degree with the glow span baked in, packs each string's weighted channel
+contribution into one 10-bit-per-channel word, and rebuilds the scan runs
+analytically for the radial
+span the live amplitudes occupy, so quiet frames only visit a thin band and a hit
+costs a single table lookup and add.
+
+The player backdrop (gradient field, track wash, dim base circle at 116 px and the
+dim track of the progress rim) is prerendered once per track into a 480x480 PSRAM
+cache; the draw callback starts each clip with a row copy from that cache instead
+of recomputing the gradient and wash per pixel. Each tick submits four
+non-overlapping dirty rectangles — top and bottom caps, plus left and right
+strips — that hug the annulus slice `[span_rlo, span_rhi]` the live amplitudes
+currently occupy (fitted analytically from `sqrt(rhi^2 - dy^2)` and
+`sqrt(rlo^2 - dy^2)`). Together they cover every angle of the ring (all four
+arcs), cost far less area than the old 280x280 bounding square, and stay clear
+of the progress arc on `BOWL_R`.
+
+A pull from the top edge opens the volume card on the player page. Any pointer
+sample on the slider restarts its idle timer; a touch outside the slider or
+three seconds without a touch closes the card again.
+
 ## Model notes
 
 The spectrum already maps -50..-6 dB to 0..1 in `app_audio_fft`, so the model only

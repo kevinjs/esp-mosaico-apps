@@ -43,8 +43,8 @@ static const char *TAG = "app.rhythm";
 
 /* Two pages. The first is the game: the bowl, the ball, and the comb. The second
  * is the player, brought in by a horizontal swipe, laid out like the fleet game
- * page: one ring around the panel, a play/pause button in the middle, and a ring
- * of rhythm bars around it that follow the spectrum.
+ * page: one ring around the panel, a play/pause button in the middle, and three
+ * neon polar strings around it that follow the spectrum.
  *
  * Both pages draw the same outer ring on the bowl rim, so turning the page leaves
  * it in place; the player paints its progress arc over that ring and the comb and
@@ -52,37 +52,44 @@ static const char *TAG = "app.rhythm";
  * fifth of a second, which would read as a freeze between two pages that are
  * otherwise identical.
  *
- * The bars are the only thing that changes every frame on the player page. A
- * frame costs ~9 ms per presented clip plus ~0.33 us per drawn pixel, so
- * repainting a whole half of the bar ring each tick (140x272 px, split into
- * three buffer-sized clips) cost ~40-50 ms per frame and held the whole page
- * — including the progress arc, which only needs a ~360 px clip — at ~20 fps
- * with uneven frame pacing. The bars are therefore split into six narrow
- * groups, one group refreshed per tick: every frame is just one small bar
- * clip plus the arc head clip, which brings the page to the ~45 fps the game
- * page already runs at, and the arc advances in even ~0.09 px steps. */
-/* Player page geometry follows the fleet music page: a 4 px bar ring wraps only
- * the central cover disc, a thin 4 px progress arc runs on the panel rim, and the
- * skip buttons sit in the gap between them. The play/pause glyph is a translucent
- * dark disc over the cover, so it reads the same at rest as while lit. */
+ * The strings are the only thing that changes every frame on the player page.
+ * The static backdrop (gradient field, track wash, base ring and the dim track
+ * of the progress rim) is prerendered once per track into a PSRAM cache, so the
+ * draw callback starts every clip with a row copy instead of recomputing the
+ * gradient and the wash per pixel; only the string band (a 280x280 box around
+ * the ring) is dirtied each tick. */
+/* Player page geometry follows the fleet music page: a thin 4 px progress arc
+ * runs on the panel rim and the cover disc sits at the centre. The play/pause
+ * glyph is a translucent dark disc over the cover, so it reads the same at rest
+ * as while lit. */
 #define APP_RHYTHM_PLAY_R 31.0f
 #define APP_RHYTHM_PLAY_HIT 56.0f
 #define APP_RHYTHM_COVER_R 90.0f
-#define APP_RHYTHM_STICKS 32
-/* The bar ring wraps only the play button: it starts just outside the disc and
- * its longest bars stop well short of the outer progress ring. */
-#define APP_RHYTHM_STICK_BASE_R 97.0f
-#define APP_RHYTHM_STICK_MIN_LEN 5.0f
-#define APP_RHYTHM_STICK_MAX_LEN 40.0f
-#define APP_RHYTHM_STICK_HALF_W 2.0f
-#define APP_RHYTHM_STICK_REACH (APP_RHYTHM_STICK_BASE_R + APP_RHYTHM_STICK_MAX_LEN)
-/* Six consecutive-bar groups; each group's bounding box stays under the
- * 16320 px single-clip limit so one group is one present (see the note above). */
-#define APP_RHYTHM_STICK_GROUPS 6
-/* One tick of bar growth (the model's 0.12/frame slope over the 5..48 px span):
- * the dirty box keeps this much headroom so ink drawn by a callback that runs
- * after the following tick still lands inside it. */
-#define APP_RHYTHM_STICK_GROW_PAD 6.0f
+/* Neon polar strings: three closed curves around the cover. r(theta) is a sum of
+ * two integer-harmonic sines so every curve closes on itself; the base radius
+ * leaves room for the full amplitude and its radial glow inside the cover ring
+ * and outside the cover disc. */
+#define APP_RHYTHM_STRINGS 3
+#define APP_RHYTHM_STRING_BASE_R 116.0f
+#define APP_RHYTHM_STRING_MAX_AMP 19.0f
+#define APP_RHYTHM_STRING_FLOOR 0.035f
+/* Base radius + full amplitude + glow reach: the square box around the ring is
+ * 280x280 and sits clear of the progress arc (BOWL_R 228). */
+#define APP_RHYTHM_STRING_REACH 140.0f
+#define APP_RHYTHM_STRING_BOX 280
+/* Curve samples: one per degree, interpolated per pixel from a fixed table. */
+#define APP_RHYTHM_STRING_STEPS 360
+/* Radius samples per turn for the draw-time curve table: 4 per degree, which
+ * keeps the linear error far below 1/16 px even at full amplitude. */
+#define APP_RHYTHM_STRING_EXP_STEPS 1440
+#define APP_RHYTHM_SIN_STEPS 720
+/* Radial glow is a 9-tap profile (offsets -4..+4 px) stored at 1/16 px steps,
+ * so the per-pixel lookup is an integer index with linear interpolation. */
+#define APP_RHYTHM_STRING_GLOW_HALF 4.5f
+#define APP_RHYTHM_STRING_GLOW_SPAN 72
+#define APP_RHYTHM_STRING_GLOW_TABLE (2 * APP_RHYTHM_STRING_GLOW_SPAN + 1)
+#define APP_RHYTHM_STRING_ATTACK_S 0.045f
+#define APP_RHYTHM_STRING_RELEASE_S 0.32f
 /* The progress ring is wider than the old 4.4 px stroke and its edge fades
  * over APP_RHYTHM_PROGRESS_SOFT pixels on each side with a smoothstep profile.
  * The wider, softer edge hides the sub-pixel steps of the head as it advances
@@ -94,7 +101,7 @@ static const char *TAG = "app.rhythm";
 /* Soft colour wash behind the cover disc, tinting the backdrop from a track's
  * palette the way the fleet page tints its background from the album art. */
 #define APP_RHYTHM_WASH_R 168.0f
-/* Top of the time line ("0:33 / 4:36") under the bar ring. */
+/* Top of the time line ("0:33 / 4:36") under the string ring. */
 #define APP_RHYTHM_TIME_Y 407.0f
 /* Long title/artist lines scroll horizontally instead of truncating: they run
  * once per period with a gap and start after a short readable pause. */
@@ -143,6 +150,8 @@ static const char *TAG = "app.rhythm";
 #define APP_RHYTHM_CARD_BAR_HALF_W 7.0f
 #define APP_RHYTHM_CARD_KNOB_R 10.0f
 #define APP_RHYTHM_CARD_BAR_HIT 20.0f
+/* The volume card folds away on its own after this long without a touch. */
+#define APP_RHYTHM_CARD_IDLE_US 3000000LL
 /* A pull arms near the top edge and only opens the card once the finger has really
  * travelled downward, so brushing the glass cannot drop a panel over the field. A
  * swipe has to be long and mostly horizontal, so a scrub cannot turn a page. */
@@ -167,6 +176,23 @@ enum app_rhythm_touch {
     APP_RHYTHM_TOUCH_SLIDER,
     APP_RHYTHM_TOUCH_BUTTON,
 };
+
+/* Per-pixel polar lookup for the string band: distance from the panel centre in
+ * 1/16 px and angle at 16 steps per degree around the circle. Precomputed once
+ * so the per-frame string pass never calls sqrt or atan2. */
+typedef struct {
+    uint16_t r16;
+    uint16_t a16;
+} string_polar_t;
+
+/* Horizontal run of pixels in one row of the string box whose radius falls in
+ * the band the strings can touch; the middle hole is where the cover disc sits. */
+typedef struct {
+    uint16_t x0;
+    uint16_t x1;
+    uint16_t h0;
+    uint16_t h1;
+} string_span_t;
 
 /* The field is a Canvas: the renderer hands back only the dirty rows, so the
  * whole bowl is redrawn per region instead of being tracked as objects. */
@@ -221,10 +247,33 @@ struct app_rhythm {
     int8_t btn_lit_drawn;
     int volume_pending;     /* percent waiting for its codec write, -1 for none */
     uint8_t volume_drawn;
-    float stick_len[APP_RHYTHM_STICKS]; /* bars currently painted, px */
-    uint8_t stick_group;                /* bar group due on the next tick */
+    /* Player string rings: energy per string (low/mid/high) and two harmonic
+     * phases per string, advanced on the tick clock. */
+    float string_energy[APP_RHYTHM_STRINGS];
+    float string_phase[APP_RHYTHM_STRINGS][2];
+    uint16_t string_glow_base[APP_RHYTHM_STRING_GLOW_TABLE];
+    uint16_t string_core_base[APP_RHYTHM_STRING_GLOW_TABLE];
+    /* Per-tick string tables, rebuilt in the tick so the five canvas clips a
+     * frame is split into all read the same frozen curve. The expanded table
+     * holds the radius at 4 steps per degree (1/16 px units) so the pixel loop
+     * does one lookup instead of interpolating; the colour tables pack three
+     * 10-bit channel sums into one word so each hit is a single add. */
+    int16_t string_curve[APP_RHYTHM_STRINGS][APP_RHYTHM_STRING_STEPS + 1];
+    int16_t string_curve_exp[APP_RHYTHM_STRINGS][APP_RHYTHM_STRING_EXP_STEPS + 1];
+    uint32_t string_col_tab[APP_RHYTHM_STRINGS][APP_RHYTHM_STRING_GLOW_TABLE];
+    uint32_t string_col_core[APP_RHYTHM_STRING_GLOW_TABLE];
+    string_polar_t *polar;  /* PSRAM: 280x280 radius/angle lookup for draw_strings */
+    string_span_t *spans;   /* PSRAM: 280 row runs, rebuilt per tick for the live band */
+    int string_row0;        /* first active row of spans, box-local */
+    int string_row1;        /* one past the last active row */
+    float span_rlo;         /* radial span of this tick's scan band, px */
+    float span_rhi;
+    uint16_t *bg_cache;     /* PSRAM: 480x480 prerendered player backdrop */
+    uint32_t bg_track;      /* track id bg_cache was prerendered for */
+    bool bg_ready;
     bool card_open;
     bool card_drawn;
+    int64_t card_touch_us;  /* last touch while the card is open; 3 s idle closes it */
     bool page_player;       /* the page the user swiped to */
     bool page_drawn;        /* the page on screen */
     uint32_t cover_track;   /* track id whose palette the cover and wash paint */
@@ -938,18 +987,418 @@ static void draw_triangle(canvas_clip_t *clip, float ax, float ay, float bx, flo
     }
 }
 
-/* The player page: its ring, progress arc, rhythm bars and controls. All of it is
- * painted into whatever dirty rectangle the Canvas hands over, exactly like the
- * game's bowl, so a switch or a changed bar only repaints that region. */
+/* The player page: its ring, progress arc, string rings and controls. All of it
+ * is painted into whatever dirty rectangle the Canvas hands over, exactly like
+ * the game's bowl, so a switch or a changed slice only repaints that region. */
 
-/* Bar colour runs cyan at the top through violet at the bottom and back, matching
- * the cyan/violet gradient of the fleet music page. */
-static uint16_t stick_color(int index)
+/* Neon polar string ring for the player page. Each string is a closed curve
+ * r(theta) = base + amplitude * (0.62*sin(n1*theta + p1) + 0.38*sin(n2*theta + p2))
+ * with coprime harmonic numbers; the amplitude follows one third of the spectrum
+ * (bass, mid, treble) through a fast-attack/slow-release envelope and keeps a
+ * small breathing floor so the ring is alive at rest. The glow is a 9-tap radial
+ * profile added onto the prerendered backdrop, with a thin white core on the
+ * main string. */
+#define APP_RHYTHM_TWO_PI 6.28318530718f
+
+typedef struct {
+    int n1;
+    int n2;
+    float speed1;
+    float speed2;
+    float weight;
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+} string_def_t;
+
+static const string_def_t k_string_defs[APP_RHYTHM_STRINGS] = {
+    {3, 5, 3.3f, -2.1f, 1.00f, 0, 215, 255},
+    {4, 7, -4.5f, 2.7f, 0.78f, 130, 75, 255},
+    {6, 9, 6.3f, -3.9f, 0.58f, 255, 50, 160},
+};
+
+static float s_sin_tab[APP_RHYTHM_SIN_STEPS + 1];
+
+static float string_sin(float rad)
 {
-    const int half = APP_RHYTHM_STICKS / 2;
-    const int distance = index <= half ? index : APP_RHYTHM_STICKS - index;
-    const float t = (float)distance / (float)half;
-    return blend565(rgb(25, 211, 255), rgb(124, 92, 255), (uint32_t)(t * 256.0f));
+    float turns = rad * (1.0f / APP_RHYTHM_TWO_PI);
+    turns -= floorf(turns);
+    const float pos = turns * (float)APP_RHYTHM_SIN_STEPS;
+    int i = (int)pos;
+    if (i >= APP_RHYTHM_SIN_STEPS) {
+        i = APP_RHYTHM_SIN_STEPS - 1;
+    }
+    const float a = s_sin_tab[i];
+    return a + (s_sin_tab[i + 1] - a) * (pos - (float)i);
+}
+
+static void strings_init_tables(struct app_rhythm *state)
+{
+    static const float profile[5] = {220.0f, 175.0f, 95.0f, 40.0f, 14.0f};
+    const int span = APP_RHYTHM_STRING_GLOW_SPAN;
+    for (int q = -span; q <= span; ++q) {
+        const float ad = fabsf((float)q) / 16.0f;
+        float w = 0.0f;
+        if (ad < APP_RHYTHM_STRING_GLOW_HALF) {
+            if (ad >= 4.0f) {
+                w = profile[4] * (APP_RHYTHM_STRING_GLOW_HALF - ad) /
+                    (APP_RHYTHM_STRING_GLOW_HALF - 4.0f);
+            } else {
+                const int i = (int)ad;
+                const float f = ad - (float)i;
+                w = profile[i] + (profile[i + 1] - profile[i]) * f;
+            }
+        }
+        state->string_glow_base[q + span] = (uint16_t)lroundf(w);
+        const float core = ad < 1.2f ? (1.0f - ad / 1.2f) * 150.0f : 0.0f;
+        state->string_core_base[q + span] = (uint16_t)lroundf(core);
+    }
+    for (int i = 0; i <= APP_RHYTHM_SIN_STEPS; ++i) {
+        s_sin_tab[i] = sinf(APP_RHYTHM_TWO_PI * (float)i / (float)APP_RHYTHM_SIN_STEPS);
+    }
+}
+
+static void strings_build_polar(struct app_rhythm *state)
+{
+    const size_t rows = APP_RHYTHM_STRING_BOX;
+    const size_t count = rows * rows;
+    state->polar = heap_caps_malloc(count * sizeof(string_polar_t),
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    state->spans = heap_caps_malloc(rows * sizeof(string_span_t),
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (state->polar == NULL || state->spans == NULL) {
+        ESP_LOGW(TAG, "no PSRAM for the string lookup; the ring stays empty");
+        return;
+    }
+    const float ox = APP_RHYTHM_CX - APP_RHYTHM_STRING_REACH;
+    const float oy = APP_RHYTHM_CY - APP_RHYTHM_STRING_REACH;
+    const float r_min = APP_RHYTHM_STRING_BASE_R - APP_RHYTHM_STRING_MAX_AMP -
+                        APP_RHYTHM_STRING_GLOW_HALF;
+    const float r_max = APP_RHYTHM_STRING_BASE_R + APP_RHYTHM_STRING_MAX_AMP +
+                        APP_RHYTHM_STRING_GLOW_HALF;
+    const float r_min_sq = r_min * r_min;
+    const float r_max_sq = r_max * r_max;
+    for (int y = 0; y < APP_RHYTHM_STRING_BOX; ++y) {
+        const float dy = (oy + (float)y + 0.5f) - APP_RHYTHM_CY;
+        const float dy_sq = dy * dy;
+        string_polar_t *row = &state->polar[(size_t)y * APP_RHYTHM_STRING_BOX];
+        for (int x = 0; x < APP_RHYTHM_STRING_BOX; ++x) {
+            const float dx = (ox + (float)x + 0.5f) - APP_RHYTHM_CX;
+            const float d_sq = dx * dx + dy_sq;
+            if (d_sq < r_min_sq || d_sq > r_max_sq) {
+                row[x] = (string_polar_t) {0, 0};
+                continue;
+            }
+            float angle = atan2f(dy, dx);
+            if (angle < 0.0f) {
+                angle += APP_RHYTHM_TWO_PI;
+            }
+            int a = (int)lroundf(angle * (360.0f * 16.0f / APP_RHYTHM_TWO_PI));
+            if (a >= 360 * 16) {
+                a = 0;
+            }
+            row[x] = (string_polar_t) {
+                .r16 = (uint16_t)lroundf(sqrtf(d_sq) * 16.0f),
+                .a16 = (uint16_t)a,
+            };
+        }
+    }
+}
+
+/* Converts a horizontal offset interval (canvas pixels from the panel centre)
+ * into a conservative box-local column range [xa, xb) for the row scan. */
+static void string_dx_run(float dxa, float dxb, int *xa, int *xb)
+{
+    const float edge = APP_RHYTHM_STRING_REACH - 0.5f;
+    /* The +512 keeps the truncating cast a floor for negative offsets too; the
+     * 0.1 slack on each end makes the range conservative by a fraction of a
+     * pixel instead of calling floorf/ceilf per row. */
+    int a = (int)(dxa + edge - 0.1f + 512.0f) - 512;
+    int b = (int)(dxb + edge + 0.1f + 512.0f) - 512 + 1;
+    if (a < 0) {
+        a = 0;
+    }
+    if (b > APP_RHYTHM_STRING_BOX) {
+        b = APP_RHYTHM_STRING_BOX;
+    }
+    if (b <= a) {
+        a = 0;
+        b = 0;
+    }
+    *xa = a;
+    *xb = b;
+}
+
+/* Rebuilds the row runs for the radial span the three curves occupy right now:
+ * the strings only ever paint inside [rlo, rhi], so scanning the whole static
+ * annulus would touch pixels that cannot light up. The runs are the exact
+ * horizontal slices of that sub-annulus, found analytically instead of by
+ * walking the polar table. */
+static void strings_build_spans(struct app_rhythm *state, int rlo16, int rhi16)
+{
+    if (state->spans == NULL) {
+        return;
+    }
+    const float r_min = APP_RHYTHM_STRING_BASE_R - APP_RHYTHM_STRING_MAX_AMP -
+                        APP_RHYTHM_STRING_GLOW_HALF;
+    const float r_max = APP_RHYTHM_STRING_BASE_R + APP_RHYTHM_STRING_MAX_AMP +
+                        APP_RHYTHM_STRING_GLOW_HALF;
+    float rlo = (float)rlo16 / 16.0f;
+    float rhi = (float)rhi16 / 16.0f;
+    if (rlo < r_min) {
+        rlo = r_min;
+    }
+    if (rhi > r_max) {
+        rhi = r_max;
+    }
+    if (rhi < rlo) {
+        const float t = rlo;
+        rlo = rhi;
+        rhi = t;
+    }
+    state->span_rlo = rlo;
+    state->span_rhi = rhi;
+    const float ox = APP_RHYTHM_CX - APP_RHYTHM_STRING_REACH;
+    const float oy = APP_RHYTHM_CY - APP_RHYTHM_STRING_REACH;
+    const float rlo_sq = rlo * rlo;
+    const float rhi_sq = rhi * rhi;
+    int first = APP_RHYTHM_STRING_BOX;
+    int last = 0;
+    for (int y = 0; y < APP_RHYTHM_STRING_BOX; ++y) {
+        const float dy = (oy + (float)y + 0.5f) - APP_RHYTHM_CY;
+        const float ady = fabsf(dy);
+        string_span_t sp = {0, 0, 0, 0};
+        if (ady < rhi) {
+            float out_sq = rhi_sq - ady * ady;
+            const float out = sqrtf(out_sq > 0.0f ? out_sq : 0.0f);
+            if (ady < rlo) {
+                float lo_sq = rlo_sq - ady * ady;
+                const float inner = sqrtf(lo_sq > 0.0f ? lo_sq : 0.0f);
+                int a, b;
+                string_dx_run(-out, -inner, &a, &b);
+                sp.x0 = (uint16_t)a;
+                sp.x1 = (uint16_t)b;
+                string_dx_run(inner, out, &a, &b);
+                sp.h0 = (uint16_t)a;
+                sp.h1 = (uint16_t)b;
+            } else {
+                int a, b;
+                string_dx_run(-out, out, &a, &b);
+                sp.x0 = (uint16_t)a;
+                sp.x1 = (uint16_t)b;
+            }
+        }
+        state->spans[y] = sp;
+        if (sp.x1 > sp.x0 || sp.h1 > sp.h0) {
+            if (y < first) {
+                first = y;
+            }
+            last = y + 1;
+        }
+    }
+    state->string_row0 = first <= last ? first : 0;
+    state->string_row1 = first <= last ? last : 0;
+}
+
+/* Rebuilds the per-tick curve samples and radial-weight tables from the current
+ * envelopes and phases, so the several canvas clips a frame is split into all
+ * read one frozen set instead of recomputing it per clip. */
+static void strings_prepare(struct app_rhythm *state)
+{
+    float energies[APP_RHYTHM_STRINGS];
+    int r_lo = 0x7FFF;
+    int r_hi = -0x7FFF;
+    for (int s = 0; s < APP_RHYTHM_STRINGS; ++s) {
+        float e = state->string_energy[s];
+        e = e < 0.0f ? 0.0f : (e > 1.0f ? 1.0f : e);
+        energies[s] = e;
+        const float amp = APP_RHYTHM_STRING_MAX_AMP * k_string_defs[s].weight *
+                          (APP_RHYTHM_STRING_FLOOR +
+                           (1.0f - APP_RHYTHM_STRING_FLOOR) * e);
+        const float p1 = state->string_phase[s][0];
+        const float p2 = state->string_phase[s][1];
+        const float n1 = (float)k_string_defs[s].n1;
+        const float n2 = (float)k_string_defs[s].n2;
+        const float step = APP_RHYTHM_TWO_PI / (float)APP_RHYTHM_STRING_STEPS;
+        int16_t *curve = state->string_curve[s];
+        for (int k = 0; k < APP_RHYTHM_STRING_STEPS; ++k) {
+            const float th = step * (float)k;
+            const float v = 0.62f * string_sin(n1 * th + p1) +
+                            0.38f * string_sin(n2 * th + p2);
+            const int r = (int)lroundf((APP_RHYTHM_STRING_BASE_R + amp * v) * 16.0f);
+            curve[k] = (int16_t)r;
+            if (r < r_lo) {
+                r_lo = r;
+            }
+            if (r > r_hi) {
+                r_hi = r;
+            }
+        }
+        curve[APP_RHYTHM_STRING_STEPS] = curve[0];
+        /* The draw loop subtracts these offsets from the pixel radius, so the
+         * glow span is baked in here and each test costs one subtract. */
+        int16_t *exp = state->string_curve_exp[s];
+        for (int a = 0; a < APP_RHYTHM_STRING_EXP_STEPS; ++a) {
+            const int k = a >> 2;
+            const int frac = a & 3;
+            const int c = curve[k];
+            const int v = c + (((curve[k + 1] - c) * frac + 2) >> 2);
+            exp[a] = (int16_t)(v - APP_RHYTHM_STRING_GLOW_SPAN);
+        }
+        exp[APP_RHYTHM_STRING_EXP_STEPS] = exp[0];
+        const uint32_t iq8 = (uint32_t)((0.58f + 0.42f * e) * 256.0f + 0.5f);
+        const uint32_t cr = k_string_defs[s].r;
+        const uint32_t cg = k_string_defs[s].g;
+        const uint32_t cb = k_string_defs[s].b;
+        uint32_t *ctab = state->string_col_tab[s];
+        for (int q = 0; q < APP_RHYTHM_STRING_GLOW_TABLE; ++q) {
+            const uint32_t w = ((uint32_t)state->string_glow_base[q] * iq8) >> 8;
+            ctab[q] = ((w * cr) >> 8) | (((w * cg) >> 8) << 10) |
+                      (((w * cb) >> 8) << 20);
+        }
+    }
+    const uint32_t core_q8 =
+        (uint32_t)((0.55f + 0.45f * energies[0]) * 256.0f + 0.5f);
+    for (int q = 0; q < APP_RHYTHM_STRING_GLOW_TABLE; ++q) {
+        const uint32_t cw =
+            ((uint32_t)state->string_core_base[q] * core_q8) >> 8;
+        state->string_col_core[q] = cw | (cw << 10) | (cw << 20);
+    }
+    strings_build_spans(state, r_lo - APP_RHYTHM_STRING_GLOW_SPAN,
+                        r_hi + APP_RHYTHM_STRING_GLOW_SPAN);
+}
+
+/* Aggregates the 48 bands into low (0..10), mid (11..27) and high (28..47)
+ * energy and advances each string's envelope and harmonic phases. A missing or
+ * silent producer drives the envelopes back to zero; the string still breathes
+ * at its amplitude floor. */
+static void strings_step(struct app_rhythm *state, const float *bands, bool active, float dt)
+{
+    static const uint8_t first[APP_RHYTHM_STRINGS] = {0, 11, 28};
+    static const uint8_t last[APP_RHYTHM_STRINGS] = {11, 28, 48};
+    for (int s = 0; s < APP_RHYTHM_STRINGS; ++s) {
+        float target = 0.0f;
+        if (active) {
+            float sum = 0.0f;
+            for (int b = first[s]; b < last[s]; ++b) {
+                sum += bands[b];
+            }
+            target = sum / (float)(last[s] - first[s]);
+            target = target < 0.0f ? 0.0f : (target > 1.0f ? 1.0f : target);
+        }
+        float env = state->string_energy[s];
+        const float tau = target > env ? APP_RHYTHM_STRING_ATTACK_S : APP_RHYTHM_STRING_RELEASE_S;
+        env += (target - env) * (dt / (tau + dt));
+        if (env < 0.002f) {
+            env = 0.0f;
+        }
+        state->string_energy[s] = env;
+        const float speed = 1.0f + 0.5f * env;
+        const float speeds[2] = {k_string_defs[s].speed1, k_string_defs[s].speed2};
+        for (int j = 0; j < 2; ++j) {
+            float p = state->string_phase[s][j] + speeds[j] * speed * dt;
+            while (p >= APP_RHYTHM_TWO_PI) {
+                p -= APP_RHYTHM_TWO_PI;
+            }
+            while (p < -APP_RHYTHM_TWO_PI) {
+                p += APP_RHYTHM_TWO_PI;
+            }
+            state->string_phase[s][j] = p;
+        }
+    }
+    strings_prepare(state);
+}
+
+static void draw_strings(canvas_clip_t *clip, const struct app_rhythm *state)
+{
+    if (state->polar == NULL || state->spans == NULL) {
+        return;
+    }
+    const int bx0 = (int)(APP_RHYTHM_CX - APP_RHYTHM_STRING_REACH);
+    const int by0 = (int)(APP_RHYTHM_CY - APP_RHYTHM_STRING_REACH);
+    int y0 = by0 + state->string_row0;
+    int y1 = by0 + state->string_row1;
+    if (y0 < clip_top(clip)) {
+        y0 = clip_top(clip);
+    }
+    if (y1 > clip_bottom(clip)) {
+        y1 = clip_bottom(clip);
+    }
+    if (y1 <= y0) {
+        return;
+    }
+    const int clip_x0 = clip_left(clip);
+    const int clip_x1 = clip_right(clip);
+    const int16_t *e0 = state->string_curve_exp[0];
+    const int16_t *e1 = state->string_curve_exp[1];
+    const int16_t *e2 = state->string_curve_exp[2];
+    const uint32_t *t0 = state->string_col_tab[0];
+    const uint32_t *t1 = state->string_col_tab[1];
+    const uint32_t *t2 = state->string_col_tab[2];
+    const uint32_t *tc = state->string_col_core;
+    uint8_t *pixels = clip->pixels;
+    const size_t stride = clip->stride;
+    const int clip_ox = clip_left(clip);
+    const int clip_oy = clip_top(clip);
+    for (int y = y0; y < y1; ++y) {
+        const string_span_t sp = state->spans[y - by0];
+        uint8_t *dst_row = pixels + (size_t)(y - clip_oy) * stride;
+        for (int run = 0; run < 2; ++run) {
+            const int sx0 = run == 0 ? sp.x0 : sp.h0;
+            const int sx1 = run == 0 ? sp.x1 : sp.h1;
+            if (sx1 <= sx0) {
+                continue;
+            }
+            int xa = bx0 + (int)sx0;
+            int xb = bx0 + (int)sx1;
+            if (xa < clip_x0) {
+                xa = clip_x0;
+            }
+            if (xb > clip_x1) {
+                xb = clip_x1;
+            }
+            if (xb <= xa) {
+                continue;
+            }
+            const string_polar_t *prow =
+                &state->polar[(size_t)(y - by0) * APP_RHYTHM_STRING_BOX + (xa - bx0)];
+            uint8_t *dst = dst_row + (size_t)(xa - clip_ox) * sizeof(uint16_t);
+            for (int x = xa; x < xb; ++x, ++prow, dst += sizeof(uint16_t)) {
+                const uint32_t pv = *(const uint32_t *)prow;
+                const int r16 = (int)(pv & 0xFFFFu);
+                const int a = (int)(pv >> 18);
+                uint32_t acc = 0;
+                int wi = r16 - e0[a];
+                if ((unsigned)wi < APP_RHYTHM_STRING_GLOW_TABLE) {
+                    acc += t0[wi];
+                    acc += tc[wi];
+                }
+                wi = r16 - e1[a];
+                if ((unsigned)wi < APP_RHYTHM_STRING_GLOW_TABLE) {
+                    acc += t1[wi];
+                }
+                wi = r16 - e2[a];
+                if ((unsigned)wi < APP_RHYTHM_STRING_GLOW_TABLE) {
+                    acc += t2[wi];
+                }
+                if (acc == 0) {
+                    continue;
+                }
+                uint16_t *pixel = (uint16_t *)dst;
+                const uint16_t px = *pixel;
+                int r = (px >> 11) & 0x1Fu;
+                int g = (px >> 5) & 0x3Fu;
+                int b = px & 0x1Fu;
+                r = ((r << 3) | (r >> 2)) + (int)(acc & 0x3FFu);
+                g = ((g << 2) | (g >> 4)) + (int)((acc >> 10) & 0x3FFu);
+                b = ((b << 3) | (b >> 2)) + (int)((acc >> 20) & 0x3FFu);
+                r = r > 255 ? 255 : r;
+                g = g > 255 ? 255 : g;
+                b = b > 255 ? 255 : b;
+                *pixel = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+            }
+        }
+    }
 }
 
 /* Progress arc from 12 o'clock, clockwise, over the shared rim ring. The radial
@@ -965,6 +1414,31 @@ static void draw_progress_arc(canvas_clip_t *clip, float fraction)
         return;
     }
     const float radius = APP_RHYTHM_BOWL_R;
+    /* A clip wholly inside the rim's hole (for example the string band) has no
+     * rim pixels at all; rejecting it here skips scanning thousands of pixels
+     * that the distance test would only discard. */
+    const float feather = APP_RHYTHM_PROGRESS_HALF_W + APP_RHYTHM_PROGRESS_SOFT;
+    const float head_reach = APP_RHYTHM_PROGRESS_HEAD_R + 1.5f;
+    const float inner = radius - feather;
+    const float outer = radius + (feather > head_reach ? feather : head_reach);
+    const float x_l = (float)clip_left(clip) + 0.5f - APP_RHYTHM_CX;
+    const float x_r = (float)clip_right(clip) - 0.5f - APP_RHYTHM_CX;
+    const float y_t = (float)clip_top(clip) + 0.5f - APP_RHYTHM_CY;
+    const float y_b = (float)clip_bottom(clip) - 0.5f - APP_RHYTHM_CY;
+    const float max_dx = fmaxf(fabsf(x_l), fabsf(x_r));
+    const float max_dy = fmaxf(fabsf(y_t), fabsf(y_b));
+    if (max_dx * max_dx + max_dy * max_dy < inner * inner) {
+        return;
+    }
+    const float min_dx = (x_l <= 0.0f && x_r >= 0.0f)
+                             ? 0.0f
+                             : fminf(fabsf(x_l), fabsf(x_r));
+    const float min_dy = (y_t <= 0.0f && y_b >= 0.0f)
+                             ? 0.0f
+                             : fminf(fabsf(y_t), fabsf(y_b));
+    if (min_dx * min_dx + min_dy * min_dy > outer * outer) {
+        return;
+    }
     if (fraction >= 0.9995f) {
         draw_ring_soft(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, radius,
                        APP_RHYTHM_PROGRESS_HALF_W, APP_RHYTHM_PROGRESS_SOFT,
@@ -1036,21 +1510,6 @@ static void draw_progress_arc(canvas_clip_t *clip, float fraction)
                    256u);
     draw_disc_soft(clip, head_x, head_y, APP_RHYTHM_PROGRESS_HEAD_R * 0.45f, 0.8f,
                    rgb(255, 255, 255), 256u);
-}
-
-static void draw_sticks(canvas_clip_t *clip, const float *lengths)
-{
-    const float step = 2.0f * 3.14159265359f / (float)APP_RHYTHM_STICKS;
-    for (int i = 0; i < APP_RHYTHM_STICKS; ++i) {
-        const float angle = (float)i * step;
-        const float dir_x = sinf(angle);
-        const float dir_y = -cosf(angle);
-        const float r0 = APP_RHYTHM_STICK_BASE_R;
-        const float r1 = r0 + lengths[i];
-        draw_capsule(clip, APP_RHYTHM_CX + dir_x * r0, APP_RHYTHM_CY + dir_y * r0,
-                     APP_RHYTHM_CX + dir_x * r1, APP_RHYTHM_CY + dir_y * r1,
-                     APP_RHYTHM_STICK_HALF_W, stick_color(i));
-    }
 }
 
 static void draw_center_button(canvas_clip_t *clip, bool playing, bool lit)
@@ -1426,13 +1885,19 @@ static void draw_time_text(canvas_clip_t *clip, const char *text)
 
 static void draw_player(canvas_clip_t *clip, const struct app_rhythm *state)
 {
-    draw_wash(clip, state->cover_track);
-    draw_ring_soft(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_BOWL_R,
-                   APP_RHYTHM_PROGRESS_HALF_W, APP_RHYTHM_PROGRESS_SOFT, rgb(28, 32, 52));
+    if (state->bg_cache == NULL) {
+        draw_wash(clip, state->cover_track);
+        draw_ring(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_STRING_BASE_R, 0.5f,
+                  rgb(28, 32, 52));
+        draw_ring_soft(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_BOWL_R,
+                       APP_RHYTHM_PROGRESS_HALF_W, APP_RHYTHM_PROGRESS_SOFT, rgb(28, 32, 52));
+    }
+    draw_strings(clip, state);
     draw_progress_arc(clip, state->progress);
-    draw_sticks(clip, state->stick_len);
-    draw_cover(clip, state, state->cover_track);
-    draw_center_button(clip, state->playing_drawn, state->btn_lit_drawn == 1);
+    if (state->bg_cache == NULL) {
+        draw_cover(clip, state, state->cover_track);
+        draw_center_button(clip, state->playing_drawn, state->btn_lit_drawn == 1);
+    }
     draw_time_text(clip, state->time_drawn);
     draw_text_line(clip, &state->line_status, APP_RHYTHM_STATUS_Y, rgb(124, 92, 255));
     draw_text_line_adv(clip, &state->line_title, APP_RHYTHM_TITLE_Y, rgb(242, 242, 242),
@@ -1464,6 +1929,41 @@ static void draw_card(canvas_clip_t *clip, int volume)
 /* The only affordance the pull has is the rim itself: the old top handle sat on
  * the outer ring and read as stray tangential pixels, so it is gone. */
 
+/* The player backdrop is static for a whole track, so it is prerendered once into
+ * a PSRAM cache and each dirty clip starts with a row copy of it instead of
+ * recomputing the gradient and the wash per pixel. */
+static void copy_bg_clip(canvas_clip_t *clip, const uint16_t *bg)
+{
+    for (uint16_t row = 0; row < clip->height; ++row) {
+        const uint16_t *src =
+            bg + (size_t)(clip->origin_y + row) * APP_RHYTHM_FIELD_W + clip->origin_x;
+        uint8_t *dst = clip->pixels + (size_t)row * clip->stride;
+        memcpy(dst, src, (size_t)clip->width * sizeof(uint16_t));
+    }
+}
+
+static void build_player_bg(struct app_rhythm *state)
+{
+    canvas_clip_t full = {
+        .pixels = (uint8_t *)state->bg_cache,
+        .stride = (size_t)APP_RHYTHM_FIELD_W * sizeof(uint16_t),
+        .origin_x = 0,
+        .origin_y = 0,
+        .width = APP_RHYTHM_FIELD_W,
+        .height = APP_RHYTHM_FIELD_H,
+    };
+    fill_field(&full);
+    draw_wash(&full, state->cover_track);
+    draw_ring(&full, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_STRING_BASE_R, 0.5f,
+              rgb(28, 32, 52));
+    draw_ring_soft(&full, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_BOWL_R,
+                   APP_RHYTHM_PROGRESS_HALF_W, APP_RHYTHM_PROGRESS_SOFT, rgb(28, 32, 52));
+    draw_cover(&full, state, state->cover_track);
+    draw_center_button(&full, state->playing_drawn, state->btn_lit_drawn == 1);
+    state->bg_track = state->cover_track;
+    state->bg_ready = true;
+}
+
 static gsp_rect_t arc_ring_rect(void);
 static gsp_rect_t arc_span_rect(float from, float to);
 static gsp_rect_t arc_head_rect(float fraction);
@@ -1491,10 +1991,18 @@ static void canvas_draw(const esp_gsp_canvas_surface_t *surface, void *user_ctx)
         .width = surface->width,
         .height = surface->height,
     };
-    fill_field(&clip);
     if (state->page_drawn) {
+        if (state->bg_cache != NULL) {
+            if (!state->bg_ready || state->bg_track != state->cover_track) {
+                build_player_bg(state);
+            }
+            copy_bg_clip(&clip, state->bg_cache);
+        } else {
+            fill_field(&clip);
+        }
         draw_player(&clip, state);
     } else {
+        fill_field(&clip);
         draw_bowl(&clip, &state->draw);
         draw_ball(&clip, state->draw.ball_x, state->draw.ball_y);
     }
@@ -1609,11 +2117,137 @@ static void invalidate(struct app_rhythm *state, gsp_rect_t rect)
 
 /* --------------------- player page: touch and repaint ---------------------- */
 
-/* Everything the player page draws: text stack, cover, wash, bars and time.
+/* Everything the player page draws: text stack, cover, wash, string ring and time.
  * One rectangle covers a whole page turn. */
 static gsp_rect_t player_widget_rect(void)
 {
     return bounds_rect(APP_RHYTHM_CX - 176.0f, 12.0f, APP_RHYTHM_CX + 176.0f, 430.0f);
+}
+
+/* Submits the dirty rectangles for the live string band. One bounding square
+ * wastes most of its area on the empty middle and corners; four rectangles
+ * (top, bottom, left, right) hug the current radial span [span_rlo, span_rhi]
+ * instead, with the split height chosen to minimise the covered area. They
+ * partition the plane without overlap so no string pixel is drawn twice, and
+ * each stays small enough to fit in a single renderer tile. */
+static void invalidate_strings(struct app_rhythm *state)
+{
+    if (state->spans == NULL) {
+        return;
+    }
+    const float rlo = state->span_rlo;
+    const float rhi = state->span_rhi;
+    if (rhi <= rlo || rhi <= 1.0f) {
+        return;
+    }
+    const float cx = APP_RHYTHM_CX;
+    const float cy = APP_RHYTHM_CY;
+    const int bx0 = (int)(cx - APP_RHYTHM_STRING_REACH);
+    const int by0 = (int)(cy - APP_RHYTHM_STRING_REACH);
+    const int bx1 = bx0 + APP_RHYTHM_STRING_BOX;
+    const int by1 = by0 + APP_RHYTHM_STRING_BOX;
+    int ry0 = by0 + state->string_row0;
+    int ry1 = by0 + state->string_row1;
+    if (ry0 < by0) {
+        ry0 = by0;
+    }
+    if (ry1 > by1) {
+        ry1 = by1;
+    }
+    if (ry1 <= ry0) {
+        return;
+    }
+    /* Split height: the top/bottom caps take rows with |dy| >= s, the side
+     * rectangles take |dy| < s. s = 0.77 * rlo keeps both caps within one
+     * tile and leaves the side rectangles narrow. */
+    const int y1_raw = (int)floorf(cy - rlo * 0.77f);
+    const int y2_raw = (int)ceilf(cy + rlo * 0.77f);
+    const int y1 = y1_raw < ry0 ? ry0 : (y1_raw > ry1 ? ry1 : y1_raw);
+    const int y2 = y2_raw < y1 ? y1 : (y2_raw > ry1 ? ry1 : y2_raw);
+    if (y1 > ry0) {
+        float dmin = cy - (float)y1 + 0.5f;
+        if (dmin < 0.0f) {
+            dmin = 0.0f;
+        }
+        const float w = sqrtf(rhi * rhi - dmin * dmin) + 1.0f;
+        int x0 = (int)floorf(cx - w);
+        int x1 = (int)ceilf(cx + w);
+        if (x0 < bx0) {
+            x0 = bx0;
+        }
+        if (x1 > bx1) {
+            x1 = bx1;
+        }
+        if (x1 > x0) {
+            invalidate(state, (gsp_rect_t) {
+                                  .x1 = (int16_t)x0,
+                                  .y1 = (int16_t)ry0,
+                                  .x2 = (int16_t)x1,
+                                  .y2 = (int16_t)y1,
+                              });
+        }
+    }
+    if (y2 < ry1) {
+        float dmin = (float)y2 + 0.5f - cy;
+        if (dmin < 0.0f) {
+            dmin = 0.0f;
+        }
+        const float w = sqrtf(rhi * rhi - dmin * dmin) + 1.0f;
+        int x0 = (int)floorf(cx - w);
+        int x1 = (int)ceilf(cx + w);
+        if (x0 < bx0) {
+            x0 = bx0;
+        }
+        if (x1 > bx1) {
+            x1 = bx1;
+        }
+        if (x1 > x0) {
+            invalidate(state, (gsp_rect_t) {
+                                  .x1 = (int16_t)x0,
+                                  .y1 = (int16_t)y2,
+                                  .x2 = (int16_t)x1,
+                                  .y2 = (int16_t)ry1,
+                              });
+        }
+    }
+    if (y2 > y1) {
+        const float d1 = fabsf((float)y1 + 0.5f - cy);
+        const float d2 = fabsf((float)y2 - 0.5f - cy);
+        const float dmax = d1 > d2 ? d1 : d2;
+        float l2 = rlo * rlo - dmax * dmax;
+        float l = l2 > 0.0f ? sqrtf(l2) : 0.0f;
+        l -= 1.0f;
+        if (l < 0.0f) {
+            l = 0.0f;
+        }
+        int lx_end = (int)floorf(cx - l - 0.5f) + 1;
+        int rx_start = (int)ceilf(cx + l - 0.5f);
+        if (lx_end > bx1) {
+            lx_end = bx1;
+        }
+        if (rx_start < bx0) {
+            rx_start = bx0;
+        }
+        if (rx_start < lx_end) {
+            rx_start = lx_end;
+        }
+        if (lx_end > bx0) {
+            invalidate(state, (gsp_rect_t) {
+                                  .x1 = (int16_t)bx0,
+                                  .y1 = (int16_t)y1,
+                                  .x2 = (int16_t)lx_end,
+                                  .y2 = (int16_t)y2,
+                              });
+        }
+        if (bx1 > rx_start) {
+            invalidate(state, (gsp_rect_t) {
+                                  .x1 = (int16_t)rx_start,
+                                  .y1 = (int16_t)y1,
+                                  .x2 = (int16_t)bx1,
+                                  .y2 = (int16_t)y2,
+                              });
+        }
+    }
 }
 
 static gsp_rect_t wash_bounds(void)
@@ -2030,13 +2664,16 @@ static void pointer_observer(esp_gsp_handle_t ui, int32_t x, int32_t y, bool pre
         if (state->touch_active) {
             player_release(state, (float)x, (float)y);
         }
-        return;
-    }
-    if (state->touch_active) {
+    } else if (state->touch_active) {
         player_move(state, (float)x, (float)y);
     } else {
         state->touch_active = true;
         player_press(state, (float)x, (float)y);
+    }
+    /* Any pointer sample while the card is up restarts its idle countdown; the
+     * tick closes it once the finger has been away for three seconds. */
+    if (state->card_open) {
+        state->card_touch_us = esp_timer_get_time();
     }
 }
 
@@ -2079,102 +2716,6 @@ static uint32_t media_position_ms(const struct app_rhythm *state, int64_t now_us
         position = media->duration_ms;
     }
     return position;
-}
-
-/* Bar target length for one of the sticks: the peak of the band group it covers.
- * The model's own attack/release smoothing is reused, so bars move with the same
- * envelope as the comb on the game page. */
-static float stick_target_len(const struct app_rhythm *state, int index)
-{
-    const int count = APP_RHYTHM_BANDS;
-    const int lo = (index * count) / APP_RHYTHM_STICKS;
-    int hi = ((index + 1) * count) / APP_RHYTHM_STICKS;
-    if (hi <= lo) {
-        hi = lo + 1;
-    }
-    if (hi > count) {
-        hi = count;
-    }
-    float amp = 0.0f;
-    for (int b = lo; b < hi; ++b) {
-        const float v = state->draw.amp[b];
-        if (v > amp) {
-            amp = v;
-        }
-    }
-    return APP_RHYTHM_STICK_MIN_LEN + amp * (APP_RHYTHM_STICK_MAX_LEN - APP_RHYTHM_STICK_MIN_LEN);
-}
-
-static void sticks_fill_all(struct app_rhythm *state)
-{
-    for (int i = 0; i < APP_RHYTHM_STICKS; ++i) {
-        state->stick_len[i] = stick_target_len(state, i);
-    }
-    state->stick_group = 0;
-}
-
-/* Bar groups: six consecutive runs of five or six bars whose combined bounding
- * box stays under one 16320 px canvas clip. */
-static const uint8_t k_stick_group_first[APP_RHYTHM_STICK_GROUPS] = {0, 5, 11, 16, 21, 27};
-static const uint8_t k_stick_group_last[APP_RHYTHM_STICK_GROUPS] = {5, 11, 16, 21, 27, 32};
-
-/* Grows the bounding box by the ink a bar covers at `length` px: the capsule's
- * two ends plus its half width and the anti-aliased skirt. */
-static void stick_bounds_add(int index, float length, float *bx1, float *by1, float *bx2,
-                             float *by2)
-{
-    const float step = 2.0f * 3.14159265359f / (float)APP_RHYTHM_STICKS;
-    const float angle = (float)index * step;
-    const float dir_x = sinf(angle);
-    const float dir_y = -cosf(angle);
-    const float margin = APP_RHYTHM_STICK_HALF_W + 2.5f;
-    const float r0 = APP_RHYTHM_STICK_BASE_R;
-    const float r1 = r0 + length;
-    const float xs[2] = {APP_RHYTHM_CX + dir_x * r0, APP_RHYTHM_CX + dir_x * r1};
-    const float ys[2] = {APP_RHYTHM_CY + dir_y * r0, APP_RHYTHM_CY + dir_y * r1};
-    for (int k = 0; k < 2; ++k) {
-        if (xs[k] - margin < *bx1) {
-            *bx1 = xs[k] - margin;
-        }
-        if (xs[k] + margin > *bx2) {
-            *bx2 = xs[k] + margin;
-        }
-        if (ys[k] - margin < *by1) {
-            *by1 = ys[k] - margin;
-        }
-        if (ys[k] + margin > *by2) {
-            *by2 = ys[k] + margin;
-        }
-    }
-}
-
-/* Recomputes one group of the bar ring and dirties just the box its changed
- * bars (old and new ink) cover. A tick then presents one small bar clip plus
- * the arc head clip instead of a whole half ring split into three, which is
- * what keeps the player page near the game page's frame rate. */
-static void sticks_update_group(struct app_rhythm *state, int group)
-{
-    const int first = k_stick_group_first[group];
-    const int last = k_stick_group_last[group];
-    bool changed = false;
-    float bx1 = (float)APP_RHYTHM_FIELD_W;
-    float by1 = (float)APP_RHYTHM_FIELD_H;
-    float bx2 = 0.0f;
-    float by2 = 0.0f;
-    for (int i = first; i < last; ++i) {
-        const float len = stick_target_len(state, i);
-        const float old = state->stick_len[i];
-        if (fabsf(len - old) >= 0.35f) {
-            const float reach = (len > old ? len : old) + APP_RHYTHM_STICK_GROW_PAD;
-            stick_bounds_add(i, reach, &bx1, &by1, &bx2, &by2);
-            state->stick_len[i] = len;
-            changed = true;
-        }
-    }
-    if (changed) {
-        invalidate(state, bounds_rect(bx1, by1, bx2, by2));
-    }
-    state->stick_group = (uint8_t)((group + 1) % APP_RHYTHM_STICK_GROUPS);
 }
 
 /* Polls the player, applies a pending volume, dirties whatever the page now shows
@@ -2326,12 +2867,14 @@ static void player_sync(struct app_rhythm *state, int64_t now_us, float dt)
     const uint32_t cover_gen = __atomic_load_n(&state->cover_gen, __ATOMIC_ACQUIRE);
     if (cover_gen != state->cover_gen_seen) {
         state->cover_gen_seen = cover_gen;
+        state->bg_ready = false;
         if (shown) {
             invalidate(state, cover_bounds());
         }
     }
     if (media->playing != state->playing_drawn) {
         state->playing_drawn = media->playing;
+        state->bg_ready = false;
         if (shown) {
             invalidate(state, play_button_rect());
         }
@@ -2339,9 +2882,14 @@ static void player_sync(struct app_rhythm *state, int64_t now_us, float dt)
     if (state->btn_lit != state->btn_lit_drawn) {
         const int previous = state->btn_lit_drawn;
         state->btn_lit_drawn = state->btn_lit;
+        state->bg_ready = false;
         if (shown && (previous >= 0 || state->btn_lit >= 0)) {
             invalidate(state, play_button_rect());
         }
+    }
+    if (state->card_open && !state->touch_active &&
+        now_us - state->card_touch_us >= APP_RHYTHM_CARD_IDLE_US) {
+        state->card_open = false;
     }
     if (media->volume != state->volume_drawn) {
         state->volume_drawn = media->volume;
@@ -2368,7 +2916,6 @@ static void player_sync(struct app_rhythm *state, int64_t now_us, float dt)
         if (to_player) {
             /* The ball is the game's: it has to go before the controls arrive. */
             invalidate(state, ball_bounds(state->draw.ball_x, state->draw.ball_y));
-            sticks_fill_all(state);
             invalidate(state, player_widget_rect());
             invalidate(state, arc_ring_rect());
             invalidate(state, time_bounds());
@@ -2413,6 +2960,7 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
     bool active = state->spectrum ? state->spectrum(bands, APP_RHYTHM_BANDS,
                                                     state->spectrum_ctx)
                                   : false;
+    strings_step(state, bands, active, dt);
     const app_rhythm_spectrum_t spectrum = {
         .bands = bands,
         .count = APP_RHYTHM_BANDS,
@@ -2436,9 +2984,6 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
     }
     app_rhythm_model_step(&state->model, dt);
     memcpy(&state->draw, &state->model, sizeof(state->draw));
-    if (state->page_drawn) {
-        sticks_update_group(state, state->stick_group);
-    }
 
     /* The flash is lit ink like the needles, so it dirties the same rectangle. */
     const bool flash_moved = state->model.flash != state->flash_drawn;
@@ -2481,8 +3026,8 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
      * than that. While the ball is over the fan the waste is small; when it flies
      * to the middle, two presents are cheaper than one big repaint.
      *
-     * The player page draws neither the comb nor the arc: its own rhythm disc is
-     * the only thing that moves there, and player_sync dirties that. The model still
+     * The player page draws neither the comb nor the arc: its own string ring is
+     * the only thing that moves there, and the player tick dirties that band. The model still
      * steps while that page is up, which is how the game page finds the ball where
      * it would have got to. */
     if (!state->page_drawn) {
@@ -2506,7 +3051,14 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
     }
     /* The page's own controls are never merged with the field: they sit inside the
      * bowl, so a union would repaint the whole interior for nothing. */
+    const bool player_was_shown = state->page_drawn;
     player_sync(state, now_us, dt);
+    /* The strings breathe and drift every tick, so the whole band is dirtied while
+     * the player page is up. A page turn already dirtied the whole player widget,
+     * so the first frame on the page does not need this band on its own. */
+    if (state->page_drawn && player_was_shown) {
+        invalidate_strings(state);
+    }
 }
 
 esp_gsp_err_t app_rhythm_create(esp_gsp_handle_t ui, app_rhythm_spectrum_fn spectrum,
@@ -2539,7 +3091,21 @@ esp_gsp_err_t app_rhythm_create(esp_gsp_handle_t ui, app_rhythm_spectrum_fn spec
     app_rhythm_model_init(&state->model);
     state->arc_drawn = state->model.arc_deg;
     memcpy(&state->draw, &state->model, sizeof(state->draw));
-    sticks_fill_all(state);
+    strings_init_tables(state);
+    state->string_phase[0][0] = 0.4f;
+    state->string_phase[0][1] = 1.2f;
+    state->string_phase[1][0] = 2.1f;
+    state->string_phase[1][1] = 0.3f;
+    state->string_phase[2][0] = 1.1f;
+    state->string_phase[2][1] = 2.6f;
+    strings_build_polar(state);
+    strings_prepare(state);
+    state->bg_cache = heap_caps_malloc((size_t)APP_RHYTHM_FIELD_W * APP_RHYTHM_FIELD_H *
+                                           sizeof(uint16_t),
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (state->bg_cache == NULL) {
+        ESP_LOGW(TAG, "no PSRAM for the player backdrop cache; drawing it per frame");
+    }
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         state->radius_cache[i] = state->model.radius[i];
     }
@@ -2660,6 +3226,15 @@ esp_gsp_err_t app_rhythm_destroy(app_rhythm_handle_t *handle)
     app_rhythm_text_free(&state->line_artist);
     if (state->cover_pixels != NULL) {
         heap_caps_free(state->cover_pixels);
+    }
+    if (state->bg_cache != NULL) {
+        heap_caps_free(state->bg_cache);
+    }
+    if (state->polar != NULL) {
+        heap_caps_free(state->polar);
+    }
+    if (state->spans != NULL) {
+        heap_caps_free(state->spans);
     }
     if (state->cover_lock != NULL) {
         vSemaphoreDelete(state->cover_lock);

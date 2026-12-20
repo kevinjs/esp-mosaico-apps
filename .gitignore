@@ -31,6 +31,7 @@ __pycache__/
 .cache/
 .codex-runs/
 *.log
+*-log*.txt
 *.tmp
 
 # Local credentials (example configuration remains versioned)
