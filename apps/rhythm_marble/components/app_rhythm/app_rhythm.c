@@ -88,14 +88,16 @@ static const char *TAG = "app.rhythm";
 #define APP_RHYTHM_STRING_GLOW_HALF 4.5f
 #define APP_RHYTHM_STRING_GLOW_SPAN 72
 #define APP_RHYTHM_STRING_GLOW_TABLE (2 * APP_RHYTHM_STRING_GLOW_SPAN + 1)
-#define APP_RHYTHM_STRING_ATTACK_S 0.015f
-#define APP_RHYTHM_STRING_RELEASE_S 0.16f
+#define APP_RHYTHM_STRING_ATTACK_S 0.040f
+#define APP_RHYTHM_STRING_RELEASE_S 0.240f
 /* Beat response: blend the group average with its loudest band, expand the
- * contrast of the resulting 0..1 energy, and let energy speed the phases up
- * by up to 75%. */
-#define APP_RHYTHM_STRING_PEAK_MIX 0.45f
-#define APP_RHYTHM_STRING_CONTRAST 1.35f
-#define APP_RHYTHM_STRING_SPEED_GAIN 0.75f
+ * contrast of the resulting 0..1 energy, and let energy speed the phases up. The FFT publishes a new peak per band every 15 ms, so a raw beat
+ * target carries frame-to-frame noise; the extra target low-pass keeps that
+ * noise from turning into a visible 1 px twitch of the ring. */
+#define APP_RHYTHM_STRING_TARGET_S 0.080f
+#define APP_RHYTHM_STRING_PEAK_MIX 0.35f
+#define APP_RHYTHM_STRING_CONTRAST 1.20f
+#define APP_RHYTHM_STRING_SPEED_GAIN 0.60f
 /* The progress ring is wider than the old 4.4 px stroke and its edge fades
  * over APP_RHYTHM_PROGRESS_SOFT pixels on each side with a smoothstep profile.
  * The wider, softer edge hides the sub-pixel steps of the head as it advances
@@ -108,7 +110,7 @@ static const char *TAG = "app.rhythm";
  * palette the way the fleet page tints its background from the album art. */
 #define APP_RHYTHM_WASH_R 168.0f
 /* Top of the time line ("0:33 / 4:36") under the string ring. */
-#define APP_RHYTHM_TIME_Y 407.0f
+#define APP_RHYTHM_TIME_Y 416.0f
 /* Long title/artist lines scroll horizontally instead of truncating: they run
  * once per period with a gap and start after a short readable pause. */
 #define APP_RHYTHM_SCROLL_SPEED 26.0f
@@ -120,9 +122,9 @@ static const char *TAG = "app.rhythm";
 #define APP_RHYTHM_STATUS_MAX_W 200
 #define APP_RHYTHM_TITLE_MAX_W 250
 #define APP_RHYTHM_ARTIST_MAX_W 260
-#define APP_RHYTHM_STATUS_Y 22.0f
-#define APP_RHYTHM_TITLE_Y 48.0f
-#define APP_RHYTHM_ARTIST_Y 385.0f
+#define APP_RHYTHM_STATUS_Y 26.0f
+#define APP_RHYTHM_TITLE_Y 56.0f
+#define APP_RHYTHM_ARTIST_Y 386.0f
 /* Ring progress is repainted whenever the fill moves ~0.1 px along the
  * circumference (2*pi*228 px), which is below one tick of a five minute track,
  * so the arc advances every frame instead of stepping. */
@@ -256,6 +258,7 @@ struct app_rhythm {
     /* Player string rings: energy per string (low/mid/high) and two harmonic
      * phases per string, advanced on the tick clock. */
     float string_energy[APP_RHYTHM_STRINGS];
+    float string_target[APP_RHYTHM_STRINGS];
     float string_phase[APP_RHYTHM_STRINGS][2];
     uint16_t string_glow_base[APP_RHYTHM_STRING_GLOW_TABLE];
     uint16_t string_core_base[APP_RHYTHM_STRING_GLOW_TABLE];
@@ -1301,9 +1304,12 @@ static void strings_step(struct app_rhythm *state, const float *bands, bool acti
             target = mean + (peak - mean) * APP_RHYTHM_STRING_PEAK_MIX;
             target = powf(target, APP_RHYTHM_STRING_CONTRAST);
         }
+        float drive = state->string_target[s];
+        drive += (target - drive) * (dt / (APP_RHYTHM_STRING_TARGET_S + dt));
+        state->string_target[s] = drive;
         float env = state->string_energy[s];
-        const float tau = target > env ? APP_RHYTHM_STRING_ATTACK_S : APP_RHYTHM_STRING_RELEASE_S;
-        env += (target - env) * (dt / (tau + dt));
+        const float tau = drive > env ? APP_RHYTHM_STRING_ATTACK_S : APP_RHYTHM_STRING_RELEASE_S;
+        env += (drive - env) * (dt / (tau + dt));
         if (env < 0.002f) {
             env = 0.0f;
         }
@@ -2136,63 +2142,29 @@ static void invalidate(struct app_rhythm *state, gsp_rect_t rect)
  * One rectangle covers a whole page turn. */
 static gsp_rect_t player_widget_rect(void)
 {
-    return bounds_rect(APP_RHYTHM_CX - 176.0f, 12.0f, APP_RHYTHM_CX + 176.0f, 430.0f);
+    return bounds_rect(APP_RHYTHM_CX - 176.0f, 12.0f, APP_RHYTHM_CX + 176.0f, 438.0f);
 }
 
-/* Submits the dirty rectangle for the live string band: one rectangle around
- * the current radial span [span_rlo, span_rhi], from the first active span row
- * to the last and as wide as the outer radius on this tick. A single rectangle
- * per tick keeps the panel update one contiguous top-to-bottom pass. The
- * earlier four-rectangle split (caps + side strips) saved area, but the
- * GRAM panel has no TE sync: the presenter writes dirty areas in submission
- * order, so the caps and side strips reached GRAM at different times and left
- * a horizontal seam across the cover disc and the upper strings. */
+/* Submits the dirty rectangle for the live string band. It is the same fixed
+ * 280x280 box every tick, not a tight box around the current radial span: on
+ * this GRAM panel a partial update is sensitive to where the write window
+ * starts, so a y origin that moved with the span every tick shifted the fixed
+ * pixels inside the window (the cover disc) by 1 px up and down. Keeping the
+ * rectangle (and therefore every strip boundary the presenter cuts from it)
+ * identical every frame leaves those pixels planted. The box edges are also
+ * multiples of 4 for the CO5300 window alignment. */
 static void invalidate_strings(struct app_rhythm *state)
 {
     if (state->spans == NULL) {
         return;
     }
-    const float rlo = state->span_rlo;
-    const float rhi = state->span_rhi;
-    if (rhi <= rlo || rhi <= 1.0f) {
-        return;
-    }
-    const float cx = APP_RHYTHM_CX;
-    const float cy = APP_RHYTHM_CY;
-    const int bx0 = (int)(cx - APP_RHYTHM_STRING_REACH);
-    const int by0 = (int)(cy - APP_RHYTHM_STRING_REACH);
-    const int bx1 = bx0 + APP_RHYTHM_STRING_BOX;
-    const int by1 = by0 + APP_RHYTHM_STRING_BOX;
-    int y0 = by0 + state->string_row0;
-    int y1 = by0 + state->string_row1;
-    if (y0 < by0) {
-        y0 = by0;
-    }
-    if (y1 > by1) {
-        y1 = by1;
-    }
-    if (y1 <= y0) {
-        return;
-    }
-    /* One pixel of slack past the outer radius keeps the span's conservative
-     * column runs inside the rectangle. */
-    const int half = (int)ceilf(rhi) + 1;
-    int x0 = (int)cx - half;
-    int x1 = (int)cx + half;
-    if (x0 < bx0) {
-        x0 = bx0;
-    }
-    if (x1 > bx1) {
-        x1 = bx1;
-    }
-    if (x1 <= x0) {
-        return;
-    }
+    const int bx0 = (int)(APP_RHYTHM_CX - APP_RHYTHM_STRING_REACH);
+    const int by0 = (int)(APP_RHYTHM_CY - APP_RHYTHM_STRING_REACH);
     invalidate(state, (gsp_rect_t) {
-                          .x1 = (int16_t)x0,
-                          .y1 = (int16_t)y0,
-                          .x2 = (int16_t)x1,
-                          .y2 = (int16_t)y1,
+                          .x1 = (int16_t)bx0,
+                          .y1 = (int16_t)by0,
+                          .x2 = (int16_t)(bx0 + APP_RHYTHM_STRING_BOX),
+                          .y2 = (int16_t)(by0 + APP_RHYTHM_STRING_BOX),
                       });
 }
 

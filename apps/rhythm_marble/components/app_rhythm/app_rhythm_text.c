@@ -13,8 +13,10 @@
 
 static const char *TAG = "app.text";
 
-/* Embedded GB2312-subset TTF (ASCII + common Chinese), placed in flash by
- * EMBED_FILES in the component that shows song titles. */
+/* Embedded Noto Sans SC subset (SIL OFL 1.1, license in assets/OFL.txt): ASCII,
+ * Latin-1 and Extended-A/B, Greek, Cyrillic, symbols, GB2312 Chinese, JIS X 0208
+ * Japanese kanji/kana and half/full-width forms, placed in flash by EMBED_FILES
+ * in the component that shows song titles. */
 extern const uint8_t _binary_font_cjk_ttf_start[];
 extern const uint8_t _binary_font_cjk_ttf_end[];
 
@@ -229,6 +231,12 @@ bool app_rhythm_text_render(const char *utf8, int px, int max_width,
     const int total = fit + (truncated ? ell_count : 0);
     for (int i = 0; i < total; ++i) {
         const uint32_t cp = i < fit ? cps[i] : ell_cps[i - fit];
+        /* A missing glyph would otherwise rasterise glyph 0 (.notdef), which is
+         * the tofu box; leave its space advance blank instead. */
+        if (!has_glyph(cp)) {
+            x += advance_of(' ');
+            continue;
+        }
         if (FT_Load_Char(s_face, cp, FT_LOAD_RENDER) != 0) {
             continue;
         }

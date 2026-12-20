@@ -11,6 +11,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 static const char *TAG = "app.bt";
@@ -213,6 +214,9 @@ static esp_err_t stack_init(void)
     return err;
 }
 
+static StaticSemaphore_t s_ready_buf;
+static SemaphoreHandle_t s_ready_sem;
+
 static void bt_task(void *arg)
 {
     (void)arg;
@@ -223,6 +227,9 @@ static void bt_task(void *arg)
         ESP_LOGI(TAG, "\"%s\" discoverable, %u B internal heap free", APP_BT_NAME,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     }
+    if (s_ready_sem != NULL) {
+        xSemaphoreGive(s_ready_sem);
+    }
     vTaskDelete(NULL);
 }
 
@@ -232,6 +239,10 @@ esp_err_t app_bt_audio_start(void)
     if (started) {
         return ESP_OK;
     }
+    s_ready_sem = xSemaphoreCreateBinaryStatic(&s_ready_buf);
+    if (s_ready_sem == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
     /* Off the render core: the stack init parks the caller for ~1 s and then
      * keeps its own tasks running on this core. */
     if (xTaskCreatePinnedToCore(bt_task, "bt.audio", 8192, NULL, 4, NULL, 1) != pdPASS) {
@@ -239,4 +250,17 @@ esp_err_t app_bt_audio_start(void)
     }
     started = true;
     return ESP_OK;
+}
+
+bool app_bt_audio_wait_ready(uint32_t timeout_ms)
+{
+    if (s_ready_sem == NULL) {
+        return false;
+    }
+    if (xSemaphoreTake(s_ready_sem, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        return false;
+    }
+    /* Leave the token in place so later callers see the same state. */
+    xSemaphoreGive(s_ready_sem);
+    return true;
 }

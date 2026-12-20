@@ -312,19 +312,26 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_gsp_esp_lcd_start(&config, &display, &application.ui));
     ESP_ERROR_CHECK(iris_screen_mirror_attach(application.ui));
 
-    /* Audio starts first so the first rendered frames already carry spectrum
-     * once a phone streams. Without Bluetooth the device stays silent. */
+    /* Bring the radio stack up first: esp_bt_controller_init runs the PHY init,
+     * including a full RF calibration on the first boot after an update when
+     * NVS has no usable calibration data. Opening and unmuting the codec
+     * before that calibration leaves the ES8311 hissing for the whole session,
+     * so the codec waits for the stack; the bound keeps a radio failure from
+     * holding the UI silent. Without Bluetooth the device stays silent. */
+    if (app_bt_audio_start() != ESP_OK) {
+        ESP_LOGW(TAG, "Bluetooth audio unavailable; the device stays silent");
+    }
+    if (!app_bt_audio_wait_ready(4000)) {
+        ESP_LOGW(TAG, "Bluetooth stack not ready; starting audio anyway");
+    }
+    ESP_LOGI(TAG, "composition: bluetooth task up");
+
+    /* Audio starts once the radio is initialized so the first rendered frames
+     * already carry spectrum once a phone streams. */
     const esp_err_t audio_err = app_audio_start();
     if (audio_err != ESP_OK) {
         ESP_LOGE(TAG, "Audio unavailable (0x%x); field runs silent", audio_err);
     }
-    /* The phone is the only audio source: the player page asks for a Bluetooth
-     * connection until one streams. The stack brings itself up on its own
-     * task, so the first frames are not delayed by the radio. */
-    if (app_bt_audio_start() != ESP_OK) {
-        ESP_LOGW(TAG, "Bluetooth audio unavailable; the device stays silent");
-    }
-    ESP_LOGI(TAG, "composition: bluetooth task up");
 
     /* The field comes before the sensor: everything the screen needs is local,
      * so a sensor transaction that stalls on the shared I2C bus must never keep

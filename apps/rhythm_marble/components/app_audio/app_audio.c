@@ -52,6 +52,16 @@ static const char *TAG = "app.audio";
  * what lights every band at once. Ramping the first ~1.5 ms across the seam
  * removes it without softening anything inside a block. */
 #define AUDIO_RAMP_FRAMES 64
+/* The 44.1 -> 48 kHz polyphase filter overshoots on loud treble material:
+ * peaks of a full-scale phone stream can leave the resampler above int16 full
+ * scale. Clamping those samples at 32767 is a hard flat top, heard as a brief
+ * crackle on high notes. A block-gain limiter was tried first and made it
+ * worse: pulling the gain down at a chunk boundary is a step in the waveform
+ * and audibly clicks on every loud block. A memoryless soft knee instead:
+ * samples below the knee are bit-exact, samples above it bend smoothly into
+ * the ceiling with no gain jump and no pumping. */
+#define AUDIO_LIM_KNEE 28672.0f /* -1.15 dBFS */
+#define AUDIO_LIM_FULL 32760.0f /* inside the int16 range */
 /* A jump above this between adjacent samples (about a third of full scale,
  * far beyond what quiet material produces) is what a glitch looks like. */
 #define AUDIO_JUMP_THRESHOLD 12000
@@ -117,17 +127,22 @@ static volatile uint32_t s_bt_in_frames;
 static volatile uint32_t s_bt_in_abs;
 static volatile uint32_t s_bt_in_hot;
 static volatile uint32_t s_rs_clips;
+/* Resampled samples above the soft knee, and the number of chunks that had at
+ * least one of them. */
+static volatile uint32_t s_lim_blocks;
 /* Large sample-to-sample jumps in the decoded PCM and in the resampled stream
  * reaching the ring. A burst of them while the music stays at a normal pitch
  * is a crackle already present in the digital samples; none of them while the
  * speaker still buzzes points at the I2S feed or the codec instead. */
 static volatile uint32_t s_bt_in_jumps;
 static volatile uint32_t s_bt_out_jumps;
+static volatile uint32_t s_bt_in_slew;
 static int16_t s_bt_jump_prev;
 static int16_t s_bt_out_prev;
 /* Downmix and resample staging for the BT callback; PSRAM keeps them out of
  * internal RAM. */
 static int16_t *s_bt_mono;
+static int32_t *s_bt_raw;
 static int16_t *s_bt_out;
 
 static StreamBufferHandle_t create_ring(void)
@@ -217,7 +232,7 @@ static void rs_reset(void)
  * `work` holds RS_TAPS samples of history followed by the chunk; output waits
  * until half a filter length of lookahead is available, so the tail of one
  * chunk joins the next without a seam. Returns frames written to `out`. */
-static int rs_block(const int16_t *work, int chunk, int16_t *out, int cap)
+static int rs_block(const int16_t *work, int chunk, int32_t *out, int cap)
 {
     int n = 0;
     const int64_t last = s_rs_total + chunk - 1;
@@ -237,18 +252,91 @@ static int rs_block(const int16_t *work, int chunk, int16_t *out, int cap)
             const int32_t c = (int32_t)c0[t] + (((int32_t)(c1[t] - c0[t]) * sub) >> 16);
             acc += c * (int32_t)work[base + t];
         }
-        int32_t v = (acc + (1 << (RS_COEF_Q - 1))) >> RS_COEF_Q;
-        if (v > 32767) {
-            v = 32767;
-            ++s_rs_clips;
-        } else if (v < -32768) {
-            v = -32768;
+        const int32_t v = (acc + (1 << (RS_COEF_Q - 1))) >> RS_COEF_Q;
+        if (v > 32767 || v < -32768) {
             ++s_rs_clips;
         }
-        out[n++] = (int16_t)v;
+        out[n++] = v;
         s_rs_pos += s_rs_step;
     }
     return n;
+}
+
+/* Turns the resampled chunk into int16 through a memoryless soft knee.
+ * Samples inside the knee are passed through unchanged; above it the excess
+ * is mapped with a tanh curve onto (knee, ceiling) so the waveform stays
+ * continuous in value and slope. Returns the number of samples written. */
+static int limit_block(const int32_t *in, int n, int16_t *out)
+{
+    if (n <= 0) {
+        return 0;
+    }
+    bool hot = false;
+    const float span = AUDIO_LIM_FULL - AUDIO_LIM_KNEE;
+    for (int i = 0; i < n; ++i) {
+        const float x = (float)in[i];
+        const float a = fabsf(x);
+        if (a <= AUDIO_LIM_KNEE) {
+            out[i] = (int16_t)in[i];
+            continue;
+        }
+        hot = true;
+        float y = AUDIO_LIM_KNEE + span * tanhf((a - AUDIO_LIM_KNEE) / span);
+        if (x < 0.0f) {
+            y = -y;
+        }
+        out[i] = (int16_t)lroundf(y);
+    }
+    if (hot) {
+        ++s_lim_blocks;
+    }
+    return n;
+}
+
+/* Full hardware bring-up from an unknown state.
+ *
+ * The codec has no reset pin and this board keeps its 3.3 V rail up across a
+ * warm reboot, so the chip inherits the state machine the previous run left,
+ * and a soft reset does not clear its analog blocks. Replay the driver's own
+ * suspend sequence first (DAC/ADC/PGA off, all bias and reference generators
+ * off, VMID down), hold it long enough for the reference capacitors to bleed,
+ * then replay the open / set_fs / start writes for 48 kHz 16-bit stereo at
+ * 12.288 MHz MCLK, ending with volume 0 and CSM on. */
+static void codec_reset_replay(void)
+{
+    static const uint8_t kPowerDown[] = {
+        /* es8311_suspend(): mute DAC, power down ADC/DAC, bias, VREF, VMID. */
+        0x32, 0x00, 0x17, 0x00, 0x0E, 0xFF, 0x12, 0x02,
+        0x14, 0x00, 0x0D, 0xFA, 0x15, 0x00, 0x02, 0x10,
+        0x00, 0x00, 0x00, 0x1F, 0x01, 0x30, 0x01, 0x00,
+        0x45, 0x00, 0x0D, 0xFC, 0x02, 0x00,
+    };
+    static const uint8_t kInit[] = {
+        /* es8311_open() */
+        0x0D, 0xFA, 0x44, 0x08, 0x44, 0x08, 0x01, 0x30,
+        0x02, 0x00, 0x03, 0x10, 0x16, 0x24, 0x04, 0x10,
+        0x05, 0x00, 0x0B, 0x00, 0x0C, 0x00, 0x10, 0x1F,
+        0x11, 0x7F, 0x00, 0x80, 0x01, 0x3F, 0x06, 0x03,
+        0x13, 0x10, 0x1B, 0x0A, 0x1C, 0x6A, 0x44, 0x08,
+        /* es8311_set_fs(): 16-bit I2S, 48 kHz from 12.288 MHz MCLK. */
+        0x09, 0x0C, 0x0A, 0x0C, 0x02, 0x00, 0x05, 0x00,
+        0x03, 0x10, 0x04, 0x10, 0x07, 0x00, 0x08, 0xFF,
+        0x06, 0x03,
+        /* es8311_start(): power up analog and DAC, bypass DAC EQ. */
+        0x00, 0x80, 0x01, 0x3F, 0x09, 0x0C, 0x0A, 0x0C,
+        0x17, 0xBF, 0x0E, 0x02, 0x12, 0x00, 0x14, 0x1A,
+        0x0D, 0x01, 0x15, 0x40, 0x37, 0x08, 0x45, 0x00,
+        /* Silence, then unmute. */
+        0x32, 0x00, 0x31, 0x00,
+    };
+    for (size_t i = 0; i + 1 < sizeof(kPowerDown); i += 2) {
+        (void)esp_codec_dev_write_reg(s_speaker, kPowerDown[i], kPowerDown[i + 1]);
+    }
+    vTaskDelay(pdMS_TO_TICKS(120));
+    for (size_t i = 0; i + 1 < sizeof(kInit); i += 2) {
+        (void)esp_codec_dev_write_reg(s_speaker, kInit[i], kInit[i + 1]);
+    }
+    ESP_LOGI(TAG, "es8311 reset: power-down + replay applied");
 }
 
 static void feed_task(void *arg)
@@ -267,8 +355,10 @@ static void feed_task(void *arg)
     uint32_t stat_in_abs = 0;
     uint32_t stat_hot = 0;
     uint32_t stat_clips = 0;
+    uint32_t stat_lim = 0;
     uint32_t stat_in_jumps = 0;
     uint32_t stat_out_jumps = 0;
+    uint32_t stat_in_slew = 0;
     uint32_t stat_max_late = 0;
     uint32_t stat_late_slow = 0;
     uint32_t stat_max_write = 0;
@@ -315,8 +405,10 @@ static void feed_task(void *arg)
             stat_in_abs = s_bt_in_abs;
             stat_hot = s_bt_in_hot;
             stat_clips = s_rs_clips;
+            stat_lim = s_lim_blocks;
             stat_in_jumps = s_bt_in_jumps;
             stat_out_jumps = s_bt_out_jumps;
+            stat_in_slew = s_bt_in_slew;
             stat_max_late = 0;
             stat_late_slow = 0;
             stat_max_write = 0;
@@ -327,8 +419,9 @@ static void feed_task(void *arg)
             s_volume_applied = s_volume;
             (void)esp_codec_dev_set_out_vol(s_speaker, s_volume);
         }
-        const size_t received = xStreamBufferReceive(s_ring, mono, sizeof(mono),
-                                                    pdMS_TO_TICKS(AUDIO_RECEIVE_TIMEOUT_MS));
+        int frames;
+        const size_t received =
+            xStreamBufferReceive(s_ring, mono, sizeof(mono), pdMS_TO_TICKS(AUDIO_RECEIVE_TIMEOUT_MS));
         if (received < sizeof(int16_t)) {
             /* The trigger level hands over whole blocks, so this only fires
              * when the phone's stream ran dry (paused or gone). The TX DMA
@@ -340,7 +433,7 @@ static void feed_task(void *arg)
             s_bt_gap = true;
             continue;
         }
-        const int frames = (int)(received / sizeof(int16_t));
+        frames = (int)(received / sizeof(int16_t));
         if (s_bt_gap) {
             s_bt_gap = false;
             const int ramp = frames < AUDIO_RAMP_FRAMES ? frames : AUDIO_RAMP_FRAMES;
@@ -401,16 +494,21 @@ static void feed_task(void *arg)
                 const uint32_t in_abs = s_bt_in_abs - stat_in_abs;
                 const uint32_t in_avg =
                     in_frames ? (uint32_t)((uint64_t)in_abs * 8u / in_frames) : 0;
+                const uint32_t slew_sum = s_bt_in_slew - stat_in_slew;
+                const uint32_t in_slew =
+                    in_frames ? (uint32_t)((uint64_t)slew_sum * 4u / in_frames) : 0;
                 ESP_LOGI(TAG,
                          "bt: %u/%u frames, %u underruns, %u dropped B, ring %u B, "
-                         "in avg %u hot %u clip %u jmp %u/%u, "
+                         "in avg %u slew %u, hot %u clip %u lim %u jmp %u/%u, "
                          "feed late max %u slow %u wmax %u us",
                          (unsigned)got, (unsigned)want,
                          (unsigned)(s_status.underruns - stat_underruns),
                          (unsigned)(s_bt_drops - stat_drops),
                          (unsigned)xStreamBufferBytesAvailable(s_ring), (unsigned)in_avg,
+                         (unsigned)in_slew,
                          (unsigned)(s_bt_in_hot - stat_hot),
                          (unsigned)(s_rs_clips - stat_clips),
+                         (unsigned)(s_lim_blocks - stat_lim),
                          (unsigned)(s_bt_in_jumps - stat_in_jumps),
                          (unsigned)(s_bt_out_jumps - stat_out_jumps),
                          (unsigned)stat_max_late, (unsigned)stat_late_slow,
@@ -420,8 +518,10 @@ static void feed_task(void *arg)
                 stat_in_abs = s_bt_in_abs;
                 stat_hot = s_bt_in_hot;
                 stat_clips = s_rs_clips;
+                stat_lim = s_lim_blocks;
                 stat_in_jumps = s_bt_in_jumps;
                 stat_out_jumps = s_bt_out_jumps;
+                stat_in_slew = s_bt_in_slew;
                 stat_max_late = 0;
                 stat_late_slow = 0;
                 stat_max_write = 0;
@@ -444,6 +544,7 @@ esp_err_t app_audio_start(void)
     rs_build_table(44100);
     s_speaker = bsp_audio_codec_speaker_init();
     ESP_RETURN_ON_FALSE(s_speaker != NULL, ESP_FAIL, TAG, "speaker codec unavailable");
+    codec_reset_replay();
     esp_codec_dev_sample_info_t info = {
         .sample_rate = AUDIO_RATE,
         .bits_per_sample = 16,
@@ -464,8 +565,9 @@ esp_err_t app_audio_start(void)
      * that stack, so both scratch buffers live here instead. */
     s_bt_mono = heap_caps_malloc((AUDIO_BT_MAX_FRAMES + RS_TAPS) * sizeof(int16_t),
                                  MALLOC_CAP_SPIRAM);
+    s_bt_raw = heap_caps_malloc(AUDIO_BT_MAX_OUT * sizeof(int32_t), MALLOC_CAP_SPIRAM);
     s_bt_out = heap_caps_malloc(AUDIO_BT_MAX_OUT * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-    if (!s_bt_mono || !s_bt_out) {
+    if (!s_bt_mono || !s_bt_raw || !s_bt_out) {
         ESP_LOGW(TAG, "bluetooth scratch unavailable; bluetooth audio stays silent");
     }
 
@@ -563,7 +665,8 @@ void app_audio_bt_rate(uint32_t sample_rate)
 
 void app_audio_bt_push(const int16_t *stereo, int frames)
 {
-    if (!s_started || !s_bt_active || !s_bt_mono || !s_bt_out || !stereo || frames <= 0) {
+    if (!s_started || !s_bt_active || !s_bt_mono || !s_bt_raw || !s_bt_out || !stereo ||
+        frames <= 0) {
         return;
     }
     while (frames > 0) {
@@ -582,6 +685,7 @@ void app_audio_bt_push(const int16_t *stereo, int frames)
                 ++s_bt_in_hot;
             }
             const int32_t jump = (int32_t)m - (int32_t)s_bt_jump_prev;
+            s_bt_in_slew += (uint32_t)(jump < 0 ? -jump : jump) >> 2;
             if (jump > AUDIO_JUMP_THRESHOLD || jump < -AUDIO_JUMP_THRESHOLD) {
                 ++s_bt_in_jumps;
             }
@@ -593,7 +697,8 @@ void app_audio_bt_push(const int16_t *stereo, int frames)
         const int16_t *out = body;
         int produced = chunk;
         if (s_src_rate != AUDIO_RATE) {
-            produced = rs_block(s_bt_mono, chunk, s_bt_out, AUDIO_BT_MAX_OUT);
+            const int raw = rs_block(s_bt_mono, chunk, s_bt_raw, AUDIO_BT_MAX_OUT);
+            produced = limit_block(s_bt_raw, raw, s_bt_out);
             out = s_bt_out;
         }
         if (produced > 0) {
