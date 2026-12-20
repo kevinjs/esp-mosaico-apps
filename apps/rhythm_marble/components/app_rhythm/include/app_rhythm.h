@@ -78,7 +78,9 @@ esp_gsp_err_t app_rhythm_set_player(app_rhythm_handle_t handle,
                                    const app_rhythm_player_t *player);
 
 /** Reports a shake gesture from the accelerometer task. The next tick asks the
- * player for the next track; safe from any task. */
+ * player for the next track, but only while the player page is up: the game
+ * page uses tilt as its control, so shaking there is ignored. Safe from any
+ * task. */
 void app_rhythm_shake(app_rhythm_handle_t handle);
 
 /** Size (width and height) of the square RGB565 cover art the player draws in

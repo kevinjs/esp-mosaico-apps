@@ -85,6 +85,14 @@ extern "C" {
  * it is a first-order filter, so a steady tilt settles with no overshoot. */
 #define APP_RHYTHM_ARC_CENTER_DEG 90.0f
 #define APP_RHYTHM_ARC_TAU_S 0.12f
+/** Half width of the arc's sweet zone around its centre, in degrees. Catches in
+ * this stretch return more bounce and light the ripple gold. */
+#define APP_RHYTHM_SWEET_HALF_DEG 10.0f
+/** Consecutive sweet-zone catches: the first one counts like any other catch, and
+ * every further sweet catch in the same run adds this many points instead of one. */
+#define APP_RHYTHM_SWEET_BONUS 3
+/** Catches in a row before the combo bounce bonus and arc warmth stop growing. */
+#define APP_RHYTHM_COMBO_MAX 10
 
 /** Immutable input for one model step: normalized 0..1 band energies. */
 typedef struct {
@@ -105,8 +113,27 @@ typedef struct {
     float ball_vx;
     float ball_vy;
     uint32_t bounces;
+    float tip_v[APP_RHYTHM_BANDS];      /*!< Radial tip speed px/s from the last step */
+    float prev_radius[APP_RHYTHM_BANDS]; /*!< Tip radius at the previous step */
     float energy; /*!< Peak amplitude of the last step, 0..1 */
     float flash;  /*!< 1 right after a catch, decaying to 0; the arc's own pulse */
+    int combo;          /*!< Consecutive catches on the needle arc; non-arc contacts reset it */
+    int sweet_streak;   /*!< Sweet-zone catches in a row; broken by any other contact */
+    /* One-shot catch report for the renderer, cleared at the start of every step.
+     * `hit_x/hit_y` is the needle tip that was struck, in field coordinates. */
+    bool hit;
+    bool sweet;       /*!< The last catch landed in the sweet zone */
+    float hit_x;
+    float hit_y;
+    float hit_power;  /*!< 0..1, how loud, fast and sweet the catch was */
+    int gain;         /*!< Points this step's catch added to the combo (0 if none) */
+    /* One-shot break report: a non-arc contact reset the combo this step. The ball
+     * position is the contact point, and `reset_combo` is what was lost so the
+     * renderer can scale the burst. */
+    bool combo_reset;
+    float reset_x;
+    float reset_y;
+    int reset_combo;
     bool primed;  /*!< False until the first spectrum arrives */
 } app_rhythm_model_t;
 
@@ -131,7 +158,9 @@ void app_rhythm_model_set_spectrum(app_rhythm_model_t *model,
 
 /** Advances the ball's straight-line flight and the collisions (the rim circle plus
  * every drawn needle capsule) by dt seconds, clamped to 1..100 ms. There is no
- * gravity: a contact mirrors the ball and keeps its speed. */
+ * gravity: a resting needle mirrors the ball, while a needle that is moving or
+ * strongly lit returns extra speed from its tip motion and band energy, with
+ * the total capped at `APP_RHYTHM_MAX_SPEED`. */
 void app_rhythm_model_step(app_rhythm_model_t *model, float dt);
 
 #ifdef __cplusplus

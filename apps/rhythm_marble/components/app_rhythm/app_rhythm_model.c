@@ -6,12 +6,39 @@
 #include <string.h>
 
 /* The ball flies in straight lines: there is no gravity, so a contact only has to
- * answer the surface. Reflection is specular and keeps the speed the ball arrived
- * with, which is what makes the field readable: the angle it leaves at is decided by
- * the needle it hit and nothing else. `START_SPEED` is therefore the speed the ball
- * runs at for the life of the field. */
+ * answer the surface. The surface the ball meets is the comb of needle tips: a
+ * 16 px ball covers six needles and only the nearest tip may supply the normal,
+ * so every contact is a tip cap that is actually drawn. A long needle is struck
+ * on its tip first, which makes the loud comb read as an arc that pokes inward
+ * instead of as a picket fence the ball slides along.
+ *
+ * A resting needle reflects specularly; a needle that is moving, lit, in the
+ * sweet zone or part of a combo pushes back harder - its own radial tip speed
+ * joins the reflection and the restitution rises with motion, amplitude, sweet
+ * zone and combo. Speed is capped at `APP_RHYTHM_MAX_SPEED` and relaxes back to
+ * `APP_RHYTHM_BALL_START_SPEED` between hits so a rally has to keep earning its
+ * pace. */
 #define APP_RHYTHM_BALL_START_SPEED 170.0f
-#define APP_RHYTHM_MAX_SPEED 280.0f
+#define APP_RHYTHM_MAX_SPEED 420.0f
+/* Speed above the start speed bleeds off with this time constant, so a burst of
+ * loud catches stays fast for about a second and then settles back. */
+#define APP_RHYTHM_SPEED_TAU_S 0.9f
+/* A tip moving at this radial speed earns the full motion bonus. Spectrum attack
+ * and release can move a tip 3.6 px per 20 ms tick (~180 px/s), so a loud beat
+ * reaches the cap while small wobble adds almost nothing. */
+#define APP_RHYTHM_NEEDLE_MOVE_REF 160.0f
+/* Restitution 1 is the exact mirror a resting needle has always given; these
+ * terms are added on top. Even a quiet needle is springy (base) so a soft track
+ * does not turn the comb into a dead wall. */
+#define APP_RHYTHM_KICK_BASE 0.22f
+#define APP_RHYTHM_KICK_AMP 0.55f
+#define APP_RHYTHM_KICK_MOTION 0.55f
+#define APP_RHYTHM_KICK_SWEET 0.35f
+#define APP_RHYTHM_KICK_COMBO 0.04f
+#define APP_RHYTHM_KICK_MAX 2.10f
+/* A contact slower than this along the normal is just the ball skimming the
+ * comb, not a catch: it still separates positions but does not count. */
+#define APP_RHYTHM_HIT_MIN_SPEED 30.0f
 #define APP_RHYTHM_GAMMA 1.5f
 #define APP_RHYTHM_ATTACK 0.55f
 #define APP_RHYTHM_RELEASE 0.18f
@@ -79,6 +106,7 @@ void app_rhythm_model_init(app_rhythm_model_t *model)
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         /* A silent band still shows NEEDLE_REST_LEN of stroke on the rail. */
         model->radius[i] = APP_RHYTHM_NEEDLE_REST_R;
+        model->prev_radius[i] = APP_RHYTHM_NEEDLE_REST_R;
     }
     model->tip_min = APP_RHYTHM_NEEDLE_REST_R;
     model->arc_deg = APP_RHYTHM_ARC_CENTER_DEG;
@@ -160,89 +188,92 @@ void app_rhythm_model_set_spectrum(app_rhythm_model_t *model,
     model->tip_min = tip_min;
 }
 
-static float clampf_local(float v, float lo, float hi)
-{
-    return v < lo ? lo : (v > hi ? hi : v);
-}
-
-static void reflect_off_wall(float *position, float *velocity, float low, float high)
+/* Bounces off a field edge; returns true when the ball touched the wall. */
+static bool reflect_off_wall(float *position, float *velocity, float low, float high)
 {
     if (*position < low) {
         *position = low;
         *velocity = fabsf(*velocity);
-    } else if (*position > high) {
+        return true;
+    }
+    if (*position > high) {
         *position = high;
         *velocity = -fabsf(*velocity);
+        return true;
     }
+    return false;
 }
 
-static void clamp_speed(app_rhythm_model_t *model)
+static void clamp_speed(app_rhythm_model_t *model, float dt)
 {
-    const float speed = sqrtf(model->ball_vx * model->ball_vx + model->ball_vy * model->ball_vy);
-    if (speed > APP_RHYTHM_MAX_SPEED) {
-        const float scale = APP_RHYTHM_MAX_SPEED / speed;
+    float speed = sqrtf(model->ball_vx * model->ball_vx + model->ball_vy * model->ball_vy);
+    if (speed <= APP_RHYTHM_BALL_START_SPEED) {
+        return;
+    }
+    float target = speed > APP_RHYTHM_MAX_SPEED ? APP_RHYTHM_MAX_SPEED : speed;
+    /* First-order decay toward the start speed, stepped with the real interval so
+     * the relaxation is the same whatever the frame rate. */
+    const float k = dt / (APP_RHYTHM_SPEED_TAU_S + dt);
+    target -= (target - APP_RHYTHM_BALL_START_SPEED) * k;
+    if (target < speed) {
+        const float scale = target / speed;
         model->ball_vx *= scale;
         model->ball_vy *= scale;
     }
 }
 
 /**
- * @brief Bounce off the needle capsules that are actually drawn.
+ * @brief Bounce off the tips of the needles that are actually drawn.
  *
  * This is the whole point of the field: the needles are both what is drawn and
  * what the ball hits, so a loud frame moves the surface and the ball leaves at an
- * angle nobody can predict. Three details matter:
+ * angle nobody can predict. Details that matter:
  *
- *  - the surface is each needle's own capsule, tail on the floating layer's base
- *    and cap on the tip, not the polyline between neighbouring tips. The polyline
- *    is a chord that lies *between* two tips, so where neighbours differ in
- *    amplitude the ball was pushed by a surface with no ink on it, which read as
- *    bouncing in mid air over the quiet needles next to a loud one;
- *  - a segment is 4.6 px and the ball is 16 px, so it covers several needles and
- *    only the nearest may supply the normal, or it reflects off a neighbour's
- *    slope and looks like it passed through;
+ *  - the surface is the comb of needle *tips*, each a cap of
+ *    `contact_r = ball radius + needle half width`. A ball is 16 px and tips are
+ *    ~4.5 px apart, so the caps overlap and the ball can never slip between two
+ *    needles; only the nearest tip supplies the normal. The old capsule test
+ *    also made the ball hit the *sides* of a long needle as it rode near the
+ *    rail: that normal is tangential to the approach, so the ball slid sideways
+ *    with no bounce and the rim backstop did the actual reflecting, which read
+ *    as a soft, dead comb exactly when the music was loud;
+ *  - the normal runs from the tip to the ball. On the inner side of the comb it
+ *    points back toward the centre, so a catch sends the ball away radially, the
+ *    way an arc would;
  *  - the contact distance carries the drawn needle's half width, so the ball
  *    stops on the visible end of the needle instead of one half-width short of
  *    it.
  *
- * A contact is a mirror and nothing else: the tangential velocity is untouched and
- * the normal part flips, so the ball leaves with the speed it arrived with and the
- * needle's own slope is the only thing that decides where it goes. The band under
- * the contact deliberately contributes no impulse; a contact is also positional,
- * because the surface moves by itself and can swallow the ball between two frames.
+ * A contact with a resting needle is a mirror. A moving or lit band adds: the
+ * tip's radial speed moves the surface the bounce is solved against, and the
+ * restitution grows with motion, amplitude, the sweet zone and the combo. Every
+ * real impact also reports to the renderer through `hit_x/hit_y` and bumps the
+ * catch flash and combo.
  */
 static bool collide_needles(app_rhythm_model_t *model, float contact_r)
 {
     float best_d2 = contact_r * contact_r;
-    float best_qx = 0.0f;
-    float best_qy = 0.0f;
+    float best_tip_x = 0.0f;
+    float best_tip_y = 0.0f;
+    float best_dir_x = 0.0f;
+    float best_dir_y = 1.0f;
     int best = -1;
 
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         const float a = app_rhythm_needle_angle(model, i) * APP_RHYTHM_DEG_TO_RAD;
         const float dir_x = cosf(a);
         const float dir_y = sinf(a);
-        /* Tail on the rail, cap at the tip: exactly the capsule the renderer draws. */
-        const float x0 = APP_RHYTHM_CX + dir_x * APP_RHYTHM_NEEDLE_BASE_R;
-        const float y0 = APP_RHYTHM_CY + dir_y * APP_RHYTHM_NEEDLE_BASE_R;
-        const float x1 = APP_RHYTHM_CX + dir_x * model->radius[i];
-        const float y1 = APP_RHYTHM_CY + dir_y * model->radius[i];
-        const float dx = x1 - x0;
-        const float dy = y1 - y0;
-        const float length_sq = dx * dx + dy * dy;
-        float t = 0.0f;
-        if (length_sq > 0.0001f) {
-            t = clampf_local(((model->ball_x - x0) * dx + (model->ball_y - y0) * dy) /
-                                 length_sq,
-                             0.0f, 1.0f);
-        }
-        const float ex = model->ball_x - (x0 + t * dx);
-        const float ey = model->ball_y - (y0 + t * dy);
+        const float tip_x = APP_RHYTHM_CX + dir_x * model->radius[i];
+        const float tip_y = APP_RHYTHM_CY + dir_y * model->radius[i];
+        const float ex = model->ball_x - tip_x;
+        const float ey = model->ball_y - tip_y;
         const float d2 = ex * ex + ey * ey;
         if (d2 < best_d2) {
             best_d2 = d2;
-            best_qx = x0 + t * dx;
-            best_qy = y0 + t * dy;
+            best_tip_x = tip_x;
+            best_tip_y = tip_y;
+            best_dir_x = dir_x;
+            best_dir_y = dir_y;
             best = i;
         }
     }
@@ -250,36 +281,81 @@ static bool collide_needles(app_rhythm_model_t *model, float contact_r)
         return false;
     }
 
-    /* The normal runs from the contact point to the ball: on the cap that is the
-     * tip's own normal, which is what a ball landing on a rounded end feels. */
-    float nx = model->ball_x - best_qx;
-    float ny = model->ball_y - best_qy;
+    /* The normal runs from the tip to the ball: on the cap that is the tip's own
+     * normal, which is what a ball landing on a rounded end feels. */
+    float nx = model->ball_x - best_tip_x;
+    float ny = model->ball_y - best_tip_y;
     const float length = sqrtf(nx * nx + ny * ny);
     if (length < 0.0001f) {
-        /* Dead centre on the segment: fall back to the radial direction. */
-        nx = best_qx - APP_RHYTHM_CX;
-        ny = best_qy - APP_RHYTHM_CY;
-        const float radial = sqrtf(nx * nx + ny * ny);
-        nx = radial > 0.0f ? nx / radial : 0.0f;
-        ny = radial > 0.0f ? ny / radial : 1.0f;
+        /* Dead centre on the tip: fall back to the radial direction. */
+        nx = best_dir_x;
+        ny = best_dir_y;
     } else {
         nx /= length;
         ny /= length;
     }
 
-    const float normal_speed = model->ball_vx * nx + model->ball_vy * ny;
-    if (normal_speed < 0.0f) {
-        /* Moving into the surface: mirror the normal component and leave the
-         * tangential one alone, so the angle out is the angle in. */
-        model->ball_vx -= 2.0f * normal_speed * nx;
-        model->ball_vy -= 2.0f * normal_speed * ny;
-        /* The needles only exist inside the fan, so any needle contact is a catch:
-         * the live stretch lights up for a moment. */
-        model->flash = 1.0f;
-        ++model->bounces;
+    /* Solve the bounce in the moving tip's frame: a tip springing outward toward
+     * the ball adds speed, a tip retracting inward takes some away. On a still
+     * needle the surface term is zero and the restitution is one, which is the
+     * exact mirror. A lit, fast, sweet or combo catch raises the restitution so
+     * that the ball leaves visibly harder. */
+    const float tip_speed = model->tip_v[best];
+    const float surface_x = best_dir_x * tip_speed;
+    const float surface_y = best_dir_y * tip_speed;
+    const float relative_n =
+        (model->ball_vx - surface_x) * nx + (model->ball_vy - surface_y) * ny;
+    if (relative_n < 0.0f) {
+        float motion = fabsf(tip_speed) / APP_RHYTHM_NEEDLE_MOVE_REF;
+        motion = motion > 1.0f ? 1.0f : motion;
+        const bool sweet =
+            fabsf(angle_delta(app_rhythm_needle_angle(model, best), model->arc_deg)) <=
+            APP_RHYTHM_SWEET_HALF_DEG;
+        const bool catch = relative_n <= -APP_RHYTHM_HIT_MIN_SPEED;
+        int combo = model->combo;
+        if (catch) {
+            /* A sweet-zone catch keeps a streak going; from the second sweet catch
+             * in a row the step is worth the bonus instead of a single point. */
+            int gain = 1;
+            if (sweet) {
+                ++model->sweet_streak;
+                if (model->sweet_streak >= 2) {
+                    gain = APP_RHYTHM_SWEET_BONUS;
+                }
+            } else {
+                model->sweet_streak = 0;
+            }
+            combo += gain;
+            model->combo = combo;
+            model->gain = gain;
+            model->flash = 1.0f;
+            model->hit = true;
+            model->hit_x = best_tip_x;
+            model->hit_y = best_tip_y;
+            model->sweet = sweet;
+            const int combo_step =
+                combo > APP_RHYTHM_COMBO_MAX ? APP_RHYTHM_COMBO_MAX : combo;
+            float power = 0.25f + 0.45f * model->amp[best] + 0.30f * motion +
+                          0.04f * (float)combo_step + (sweet ? 0.20f : 0.0f);
+            power = power > 1.0f ? 1.0f : power;
+            model->hit_power = power;
+            ++model->bounces;
+        }
+        const int combo_step = combo > APP_RHYTHM_COMBO_MAX ? APP_RHYTHM_COMBO_MAX : combo;
+        float restitution = 1.0f + APP_RHYTHM_KICK_BASE + APP_RHYTHM_KICK_AMP * model->amp[best] +
+                            APP_RHYTHM_KICK_MOTION * motion +
+                            APP_RHYTHM_KICK_COMBO * (float)combo_step;
+        if (sweet) {
+            restitution += APP_RHYTHM_KICK_SWEET;
+        }
+        if (restitution > APP_RHYTHM_KICK_MAX) {
+            restitution = APP_RHYTHM_KICK_MAX;
+        }
+        model->ball_vx -= (1.0f + restitution) * relative_n * nx;
+        model->ball_vy -= (1.0f + restitution) * relative_n * ny;
     }
-    model->ball_x = best_qx + nx * contact_r;
-    model->ball_y = best_qy + ny * contact_r;
+    model->ball_x = best_tip_x + nx * contact_r;
+    model->ball_y = best_tip_y + ny * contact_r;
     return true;
 }
 
@@ -304,8 +380,9 @@ static void integrate(app_rhythm_model_t *model, float dt)
      * whole circle keeps the end needles solid from outside, so there is no
      * boundary the ball can pop across. The gate skips the walk while the ball
      * cannot possibly reach the deepest cap. */
+    bool needle_contact = false;
     if (distance >= model->tip_min - contact_r - 1.0f) {
-        (void)collide_needles(model, contact_r);
+        needle_contact = collide_needles(model, contact_r);
         dx = model->ball_x - APP_RHYTHM_CX;
         dy = model->ball_y - APP_RHYTHM_CY;
         distance = sqrtf(dx * dx + dy * dy);
@@ -324,13 +401,37 @@ static void integrate(app_rhythm_model_t *model, float dt)
             model->ball_vy -= 2.0f * normal_speed * ny;
             ++model->bounces;
         }
+        /* Touching the rim outside the needle comb is a non-arc contact: the
+         * rally is over and the consecutive counter starts again from zero. A
+         * needle catch that pushed the ball outward against the backstop in the
+         * same substep is still an arc contact and keeps the count. */
+        if (!needle_contact && (model->combo > 0 || model->sweet_streak > 0)) {
+            if (model->combo > 0) {
+                model->combo_reset = true;
+                model->reset_x = model->ball_x;
+                model->reset_y = model->ball_y;
+                model->reset_combo = model->combo;
+            }
+            model->combo = 0;
+            model->sweet_streak = 0;
+        }
     }
 
-    reflect_off_wall(&model->ball_x, &model->ball_vx, APP_RHYTHM_BALL_R,
-                     APP_RHYTHM_FIELD_W - APP_RHYTHM_BALL_R);
-    reflect_off_wall(&model->ball_y, &model->ball_vy, APP_RHYTHM_BALL_R,
-                     APP_RHYTHM_FIELD_H - APP_RHYTHM_BALL_R);
-    clamp_speed(model);
+    const bool wall_x = reflect_off_wall(&model->ball_x, &model->ball_vx, APP_RHYTHM_BALL_R,
+                                        APP_RHYTHM_FIELD_W - APP_RHYTHM_BALL_R);
+    const bool wall_y = reflect_off_wall(&model->ball_y, &model->ball_vy, APP_RHYTHM_BALL_R,
+                                        APP_RHYTHM_FIELD_H - APP_RHYTHM_BALL_R);
+    if (wall_x || wall_y) {
+        if (model->combo > 0) {
+            model->combo_reset = true;
+            model->reset_x = model->ball_x;
+            model->reset_y = model->ball_y;
+            model->reset_combo = model->combo;
+        }
+        model->combo = 0;
+        model->sweet_streak = 0;
+    }
+    clamp_speed(model, dt);
 }
 
 void app_rhythm_model_step(app_rhythm_model_t *model, float dt)
@@ -339,6 +440,20 @@ void app_rhythm_model_step(app_rhythm_model_t *model, float dt)
         return;
     }
     dt = dt > 0.1f ? 0.1f : dt;
+    /* Tip speed drives the collision's moving-surface term. The spectrum is
+     * applied once per tick before this call, so the whole interval's change is
+     * this step's surface velocity. */
+    const float inv_dt = 1.0f / dt;
+    for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
+        model->tip_v[i] = (model->radius[i] - model->prev_radius[i]) * inv_dt;
+        model->prev_radius[i] = model->radius[i];
+    }
+    /* One-shot catch/break reports: only this step's contacts are visible to the
+     * renderer. The consecutive counter is not time-limited; it resets only
+     * when the ball touches something that is not the needle arc. */
+    model->hit = false;
+    model->gain = 0;
+    model->combo_reset = false;
     /* The catch flash is linear in time, so it fades at the same rate whatever the
      * frame rate is doing. */
     if (model->flash > 0.0f) {

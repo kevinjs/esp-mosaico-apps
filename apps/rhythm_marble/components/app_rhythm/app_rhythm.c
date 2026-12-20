@@ -40,6 +40,30 @@ static const char *TAG = "app.rhythm";
  * reach the renderer: 0.1 degree at the rim is a little over a third of a pixel,
  * and it only decides when the next repaint is worth asking for. */
 #define APP_RHYTHM_ARC_REDRAW_DEG 0.1f
+/* Catch spark: a ring and six small sparks expanding from the struck needle tip.
+ * The effect lives for 0.26 s and is contained in the ball's own dirty box, so it
+ * costs no extra present. */
+#define APP_RHYTHM_HIT_FX_S 0.26f
+#define APP_RHYTHM_HIT_FX_R 22.0f
+/* Break burst: a non-arc contact clears the combo and fires a small orange ring
+ * with debris from the contact point. Its size grows with the lost combo. */
+#define APP_RHYTHM_MISS_FX_S 0.34f
+#define APP_RHYTHM_MISS_FX_R 32.0f
+/* Consecutive-catch counter: 5x7 vector digits (three at most) plus a fading
+ * "+k" suffix, just below the cover disc between the cover and the deepest tip. */
+#define APP_RHYTHM_COUNTER_PX 3
+#define APP_RHYTHM_COUNTER_Y 356.0f
+/* How long the "+k" gain tag lingers and fades. The alpha is quantised to this
+ * many levels so the fade costs only a few small presents instead of one per
+ * frame, and the committed count rolls over when the tag reaches zero. */
+#define APP_RHYTHM_GAIN_FADE_S 0.60f
+#define APP_RHYTHM_GAIN_FADE_STEPS 5
+/* The game page keeps the cover disc as a dim backdrop layer: same circle, same
+ * place, low opacity so it reads as wallpaper behind the bowl instead of
+ * competing with the needles and the ball. The player page keeps it at full
+ * strength. */
+#define APP_RHYTHM_GAME_WASH_OPACITY 110u
+#define APP_RHYTHM_GAME_COVER_OPACITY 72u
 
 /* Two pages. The first is the game: the bowl, the ball, and the comb. The second
  * is the player, brought in by a horizontal swipe, laid out like the fleet game
@@ -237,6 +261,44 @@ struct app_rhythm {
     /* Catch flash the last repaint was asked for, so the fade is repainted frame by
      * frame and the frame that ends it still clears the last of it. */
     float flash_drawn;
+    /* Counter state: the committed count and the pending "+k" tag with its fade
+     * alpha, plus frozen copies for the draw callback. The heat value follows the
+     * model's combo so the arc and the digits change colour together. */
+    int combo_prev;
+    int combo_base;
+    int combo_gain;
+    float combo_gain_age;
+    uint32_t combo_gain_alpha;
+    int combo_base_drawn;
+    int combo_gain_drawn;
+    uint32_t combo_gain_alpha_drawn;
+    int combo_heat_drawn;
+    /* Catch spark (game page only): the model reports where a needle was struck
+     * and the renderer lets a ring and sparks expand from it. The drawn copy is
+     * frozen like the model because the draw callback may run a tick later. */
+    bool hit_fx;
+    float hit_fx_x;
+    float hit_fx_y;
+    float hit_fx_age;
+    float hit_fx_power;
+    bool hit_fx_sweet;
+    bool hit_fx_drawn;
+    float hit_fx_drawn_x;
+    float hit_fx_drawn_y;
+    float hit_fx_drawn_age;
+    float hit_fx_drawn_power;
+    bool hit_fx_drawn_sweet;
+    /* Break burst (game page only): fired when a non-arc contact clears the combo. */
+    bool miss_fx;
+    float miss_fx_x;
+    float miss_fx_y;
+    float miss_fx_age;
+    int miss_fx_combo;
+    bool miss_fx_drawn;
+    float miss_fx_drawn_x;
+    float miss_fx_drawn_y;
+    float miss_fx_drawn_age;
+    int miss_fx_drawn_combo;
     uint32_t bands;
     int64_t last_tick_us;
     esp_gsp_err_t last_error;
@@ -587,13 +649,25 @@ static void draw_rim_arc(canvas_clip_t *clip, const app_rhythm_model_t *model)
     const float core = APP_RHYTHM_ARC_ACTIVE_HALF_W;
     /* A catch lights the whole live stretch for a moment. Only the colour and the
      * glow's strength change: widening the stroke would push ink past the fan's own
-     * dirty rectangle and bring back the clipped-glow flicker. */
+     * dirty rectangle and bring back the clipped-glow flicker. The middle of the
+     * arc is a sweet zone painted gold; the arc warms toward gold with the combo so
+     * a chain of catches is readable from the rim alone. */
     const float flash = model->flash;
-    const uint16_t color =
-        flash > 0.0f
-            ? blend565(rgb(25, 211, 255), rgb(255, 255, 255),
-                       (uint32_t)(flash * 0.85f * 256.0f))
-            : rgb(25, 211, 255);
+    float combo_heat = (float)model->combo / (float)APP_RHYTHM_COMBO_MAX;
+    combo_heat = combo_heat > 1.0f ? 1.0f : combo_heat;
+    const uint16_t cyan = rgb(25, 211, 255);
+    const uint16_t warm = rgb(255, 194, 64);
+    const uint16_t gold = rgb(255, 230, 136);
+    const uint16_t base_color =
+        blend565(cyan, warm, (uint32_t)(combo_heat * 0.55f * 256.0f));
+    const float center_rad = model->arc_deg * APP_RHYTHM_DEG_TO_RAD;
+    const float sweet_cx = cosf(center_rad);
+    const float sweet_cy = sinf(center_rad);
+    const float sweet_cos_in =
+        cosf((APP_RHYTHM_SWEET_HALF_DEG - 1.0f) * APP_RHYTHM_DEG_TO_RAD);
+    const float sweet_cos_out =
+        cosf((APP_RHYTHM_SWEET_HALF_DEG + 1.0f) * APP_RHYTHM_DEG_TO_RAD);
+    const float sweet_span_cos = sweet_cos_in - sweet_cos_out;
     /* The half pixel turns the reach into an anti-aliased edge at zero alpha. */
     const float reach_in = APP_RHYTHM_ARC_GLOW_IN + 0.5f;
     const float reach_out = APP_RHYTHM_ARC_GLOW_OUT + 0.5f;
@@ -656,8 +730,10 @@ static void draw_rim_arc(canvas_clip_t *clip, const app_rhythm_model_t *model)
         max_y = clip_bottom(clip) - 1;
     }
     /* The halo sits at a little over half the core's brightness, which is what reads
-     * as a glow rather than as a thicker line; a catch pushes it up toward the core. */
-    const float glow = 0.55f + 0.4f * flash;
+     * as a glow rather than as a thicker line; a catch pushes it up toward the core
+     * and a growing combo keeps it warm. */
+    float glow = 0.50f + 0.35f * flash + 0.20f * combo_heat;
+    glow = glow > 0.95f ? 0.95f : glow;
     for (int y = min_y; y <= max_y; ++y) {
         const float dy = (float)y + 0.5f - APP_RHYTHM_CY;
         const float dy_sq = dy * dy;
@@ -747,7 +823,21 @@ static void draw_rim_arc(canvas_clip_t *clip, const app_rhythm_model_t *model)
                     edge = 1.0f;
                 }
                 const float alpha_f = coverage * edge;
-                blend_pixel(clip, x, y, color,
+                /* Projection onto the arc's centre direction gives the angle
+                 * off-centre with no atan2: the sweet zone is the stretch where
+                 * that cosine clears the zone's own half angle. */
+                const float inv_distance = distance > 0.0001f ? 1.0f / distance : 0.0f;
+                const float along = (dx * sweet_cx + dy * sweet_cy) * inv_distance;
+                float sweet = (along - sweet_cos_out) / sweet_span_cos;
+                sweet = sweet < 0.0f ? 0.0f : (sweet > 1.0f ? 1.0f : sweet);
+                const uint16_t ring_color =
+                    blend565(base_color, gold, (uint32_t)(sweet * 256.0f));
+                const uint16_t pixel_color =
+                    flash > 0.0f
+                        ? blend565(ring_color, rgb(255, 255, 255),
+                                   (uint32_t)(flash * 0.85f * 256.0f))
+                        : ring_color;
+                blend_pixel(clip, x, y, pixel_color,
                             alpha_f >= 1.0f ? 256u : (uint32_t)(alpha_f * 256.0f));
             }
         }
@@ -857,6 +947,142 @@ static void draw_disc_alpha(canvas_clip_t *clip, float cx, float cy, float radiu
 static void draw_disc(canvas_clip_t *clip, float cx, float cy, float radius, uint16_t color)
 {
     draw_disc_alpha(clip, cx, cy, radius, color, 256u);
+}
+
+/* Catch spark: a thin ring and six small sparks expand from the needle tip the
+ * ball struck. A sweet-zone catch turns them gold and a harder catch is
+ * brighter. The whole effect stays inside APP_RHYTHM_HIT_FX_R + 8 px of the
+ * strike point, which the tick adds to the ball's dirty box. */
+static void draw_hit_fx(canvas_clip_t *clip, const struct app_rhythm *state)
+{
+    if (!state->hit_fx_drawn || state->hit_fx_drawn_age >= APP_RHYTHM_HIT_FX_S) {
+        return;
+    }
+    const float t = state->hit_fx_drawn_age / APP_RHYTHM_HIT_FX_S;
+    const float cx = state->hit_fx_drawn_x;
+    const float cy = state->hit_fx_drawn_y;
+    const float fade = 1.0f - t;
+    const float alpha = fade * fade * (0.55f + 0.45f * state->hit_fx_drawn_power);
+    const uint16_t color =
+        state->hit_fx_drawn_sweet ? rgb(255, 214, 96) : rgb(150, 232, 255);
+    const float ring_r = 5.0f + (APP_RHYTHM_HIT_FX_R - 5.0f) * t;
+    const float half_w = 1.5f;
+    const float outer = ring_r + half_w + 1.5f;
+    int min_x = (int)floorf(cx - outer);
+    int max_x = (int)ceilf(cx + outer);
+    int min_y = (int)floorf(cy - outer);
+    int max_y = (int)ceilf(cy + outer);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    const uint32_t ring_alpha = (uint32_t)(alpha * 256.0f);
+    for (int y = min_y; y <= max_y; ++y) {
+        const float dy = (float)y + 0.5f - cy;
+        for (int x = min_x; x <= max_x; ++x) {
+            const float dx = (float)x + 0.5f - cx;
+            const float distance = sqrtf(dx * dx + dy * dy);
+            const float coverage = half_w + 0.5f - fabsf(distance - ring_r);
+            if (coverage <= 0.0f) {
+                continue;
+            }
+            const uint32_t cov = coverage >= 1.0f ? 256u : (uint32_t)(coverage * 256.0f);
+            blend_pixel(clip, x, y, color, (cov * ring_alpha) >> 8);
+        }
+    }
+    if (t < 0.75f) {
+        const float spark_alpha = (uint32_t)(alpha * 0.85f * 256.0f);
+        const float spark_r = 7.0f + (APP_RHYTHM_HIT_FX_R + 5.0f) * t;
+        for (int k = 0; k < 6; ++k) {
+            const float angle = (float)k * 1.0471976f + 0.35f;
+            draw_disc_alpha(clip, cx + cosf(angle) * spark_r, cy + sinf(angle) * spark_r, 1.7f,
+                            color, spark_alpha);
+        }
+    }
+}
+
+/* Break burst: a warm orange ring, a short core flash and eight debris dots fly
+ * out from the contact point when the ball touches a surface that is not the
+ * needle arc. Bigger lost combos throw the ring further; everything stays inside
+ * APP_RHYTHM_MISS_FX_R of the contact point, which the tick adds to the ball's
+ * dirty box. */
+static void draw_miss_fx(canvas_clip_t *clip, const struct app_rhythm *state)
+{
+    if (!state->miss_fx_drawn || state->miss_fx_drawn_age >= APP_RHYTHM_MISS_FX_S) {
+        return;
+    }
+    const float t = state->miss_fx_drawn_age / APP_RHYTHM_MISS_FX_S;
+    const float cx = state->miss_fx_drawn_x;
+    const float cy = state->miss_fx_drawn_y;
+    const float fade = 1.0f - t;
+    const float alpha = fade * fade;
+    int combo = state->miss_fx_drawn_combo;
+    if (combo > APP_RHYTHM_COMBO_MAX) {
+        combo = APP_RHYTHM_COMBO_MAX;
+    }
+    if (combo < 1) {
+        combo = 1;
+    }
+    const float strength = (float)combo / (float)APP_RHYTHM_COMBO_MAX;
+    const float ease = 1.0f - fade * fade;
+    const float travel = 10.0f + 10.0f * strength;
+    const float ring_r = 6.0f + travel * ease;
+    const float half_w = 1.8f;
+    const float outer = ring_r + half_w + 1.5f;
+    const uint16_t color = rgb(255, 104, 72);
+    int min_x = (int)floorf(cx - outer);
+    int max_x = (int)ceilf(cx + outer);
+    int min_y = (int)floorf(cy - outer);
+    int max_y = (int)ceilf(cy + outer);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    uint32_t ring_alpha = (uint32_t)(alpha * 256.0f);
+    ring_alpha = ring_alpha > 256u ? 256u : ring_alpha;
+    for (int y = min_y; y <= max_y; ++y) {
+        const float dy = (float)y + 0.5f - cy;
+        for (int x = min_x; x <= max_x; ++x) {
+            const float dx = (float)x + 0.5f - cx;
+            const float distance = sqrtf(dx * dx + dy * dy);
+            const float coverage = half_w + 0.5f - fabsf(distance - ring_r);
+            if (coverage <= 0.0f) {
+                continue;
+            }
+            const uint32_t cov = coverage >= 1.0f ? 256u : (uint32_t)(coverage * 256.0f);
+            blend_pixel(clip, x, y, color, (cov * ring_alpha) >> 8);
+        }
+    }
+    if (t < 0.6f) {
+        const float core_fade = 1.0f - t / 0.6f;
+        const uint32_t core_alpha = (uint32_t)(core_fade * alpha * 0.6f * 256.0f);
+        draw_disc_alpha(clip, cx, cy, 4.0f + 6.0f * ease, rgb(255, 190, 110), core_alpha);
+    }
+    if (t < 0.8f) {
+        const uint32_t spark_alpha = (uint32_t)(alpha * 0.9f * 256.0f);
+        const float spark_r = ring_r + 2.8f;
+        for (int k = 0; k < 8; ++k) {
+            const float angle = (float)k * 0.7853982f + 0.25f;
+            draw_disc_alpha(clip, cx + cosf(angle) * spark_r, cy + sinf(angle) * spark_r, 1.8f,
+                            color, spark_alpha);
+        }
+    }
 }
 
 /* Disc with the same smoothstep edge as draw_ring_soft. The 50% contour is at
@@ -1676,7 +1902,7 @@ static cover_palette_t cover_palette(uint32_t key)
     }
 }
 
-static void draw_wash(canvas_clip_t *clip, uint32_t key)
+static void draw_wash(canvas_clip_t *clip, uint32_t key, uint32_t opacity)
 {
     const cover_palette_t pal = cover_palette(key);
     const uint16_t color = blend565(pal.from, pal.to, 150u);
@@ -1709,14 +1935,14 @@ static void draw_wash(canvas_clip_t *clip, uint32_t key)
                 continue;
             }
             const float a = u * u * 0.34f;
-            blend_pixel(clip, x, y, color, (uint32_t)(a * 256.0f));
+            blend_pixel(clip, x, y, color, (uint32_t)(a * (float)opacity));
         }
     }
 }
 
 /* Duotone disc along the down-right diagonal with an analytic edge. */
 static void draw_gradient_disc(canvas_clip_t *clip, float cx, float cy, float radius,
-                               uint16_t from, uint16_t to)
+                               uint16_t from, uint16_t to, uint32_t opacity)
 {
     const float outer = radius + 0.5f;
     const float inv = 1.0f / (2.8284271f * radius);
@@ -1748,13 +1974,14 @@ static void draw_gradient_disc(canvas_clip_t *clip, float cx, float cy, float ra
             t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
             const uint16_t color = blend565(from, to, (uint32_t)(t * 256.0f));
             const uint32_t alpha =
-                coverage >= 1.0f ? 256u : (uint32_t)(coverage * 256.0f);
+                coverage >= 1.0f ? opacity : (uint32_t)(coverage * (float)opacity);
             blend_pixel(clip, x, y, color, alpha);
         }
     }
 }
 
-static void draw_art_disc(canvas_clip_t *clip, const uint16_t *pixels, int size)
+static void draw_art_disc(canvas_clip_t *clip, const uint16_t *pixels, int size,
+                          uint32_t opacity)
 {
     const float radius = APP_RHYTHM_COVER_R;
     const float outer = radius + 0.5f;
@@ -1797,33 +2024,37 @@ static void draw_art_disc(canvas_clip_t *clip, const uint16_t *pixels, int size)
             }
             const uint16_t color = pixels[(size_t)v * size + u];
             const uint32_t alpha =
-                coverage >= 1.0f ? 256u : (uint32_t)(coverage * 256.0f);
+                coverage >= 1.0f ? opacity : (uint32_t)(coverage * (float)opacity);
             blend_pixel(clip, x, y, color, alpha);
         }
     }
 }
 
-static void draw_cover(canvas_clip_t *clip, const struct app_rhythm *state, uint32_t key)
+static void draw_cover(canvas_clip_t *clip, const struct app_rhythm *state, uint32_t key,
+                       uint32_t opacity)
 {
+    const uint16_t under = rgb(4, 6, 12);
     bool drew_art = false;
     if (state->cover_lock != NULL && key != 0 && state->cover_pixels != NULL &&
         xSemaphoreTake(state->cover_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
         if (state->cover_id == key) {
-            draw_art_disc(clip, state->cover_pixels, APP_RHYTHM_COVER_SIZE);
+            draw_art_disc(clip, state->cover_pixels, APP_RHYTHM_COVER_SIZE, opacity);
             drew_art = true;
         }
         xSemaphoreGive(state->cover_lock);
     }
     if (drew_art) {
         draw_ring(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_COVER_R - 1.0f, 1.0f,
-                  rgb(168, 176, 204));
+                  opacity >= 256u ? rgb(168, 176, 204)
+                                  : blend565(under, rgb(168, 176, 204), opacity));
         return;
     }
     const cover_palette_t pal = cover_palette(key);
     draw_gradient_disc(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_COVER_R, pal.from,
-                       pal.to);
+                       pal.to, opacity);
     const uint16_t glint = blend565(pal.from, rgb(255, 255, 255), 100u);
-    draw_ring(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_COVER_R - 1.0f, 1.0f, glint);
+    draw_ring(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_COVER_R - 1.0f, 1.0f,
+              opacity >= 256u ? glint : blend565(under, glint, opacity));
 }
 
 /* 5x7 pixel font for the time line: digits, colon and slash only. */
@@ -1838,6 +2069,7 @@ static const uint8_t *time_glyph(char ch)
     };
     static const uint8_t colon[7] = {0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00};
     static const uint8_t slash[7] = {0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x00};
+    static const uint8_t plus[7] = {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00};
     if (ch >= '0' && ch <= '9') {
         return digits[ch - '0'];
     }
@@ -1846,6 +2078,9 @@ static const uint8_t *time_glyph(char ch)
     }
     if (ch == '/') {
         return slash;
+    }
+    if (ch == '+') {
+        return plus;
     }
     return NULL;
 }
@@ -1904,10 +2139,99 @@ static void draw_time_text(canvas_clip_t *clip, const char *text)
     }
 }
 
+/* Consecutive-catch counter on the game page: the committed count, plus a "+k"
+ * gain tag that lingers and fades when a catch lands. The tag is drawn in the
+ * same row ("n+1") and blended toward the dark field as it fades; when it is
+ * gone the counter shows the new total. A non-arc contact sets it straight back
+ * to zero. Zero is dim; live values heat from cyan to gold with the combo, and a
+ * sweet-zone bonus tag is gold. */
+static void draw_combo_counter(canvas_clip_t *clip, int base, int gain, uint32_t gain_alpha,
+                               int heat)
+{
+    if (base < 0) {
+        base = 0;
+    } else if (base > 999) {
+        base = 999;
+    }
+    char text[10];
+    int len = 0;
+    if (base >= 100) {
+        text[len++] = (char)('0' + (base / 100) % 10);
+    }
+    if (base >= 10) {
+        text[len++] = (char)('0' + (base / 10) % 10);
+    }
+    text[len++] = (char)('0' + base % 10);
+    const int base_len = len;
+    if (gain > 0) {
+        if (gain > 999) {
+            gain = 999;
+        }
+        char tag[4];
+        int n = 0;
+        int g = gain;
+        do {
+            tag[n++] = (char)('0' + g % 10);
+            g /= 10;
+        } while (g > 0);
+        text[len++] = '+';
+        while (n > 0) {
+            text[len++] = tag[--n];
+        }
+    }
+    if (heat < 0) {
+        heat = 0;
+    }
+    uint16_t main_color;
+    if (heat == 0) {
+        main_color = rgb(88, 102, 120);
+    } else {
+        float heat_f = (float)heat / (float)APP_RHYTHM_COMBO_MAX;
+        heat_f = heat_f > 1.0f ? 1.0f : heat_f;
+        main_color = blend565(rgb(120, 226, 255), rgb(255, 220, 120),
+                              (uint32_t)((0.35f + 0.65f * heat_f) * 256.0f));
+    }
+    uint16_t tag_color = main_color;
+    if (gain >= 2) {
+        tag_color = rgb(255, 226, 120);
+    }
+    const uint16_t under = rgb(4, 6, 12);
+    if (gain_alpha > 255u) {
+        gain_alpha = 255u;
+    }
+    const uint16_t tag_faded = blend565(under, tag_color, gain_alpha);
+    const int scale = APP_RHYTHM_COUNTER_PX;
+    const int advance = 6 * scale;
+    const int width = len * advance - scale;
+    const int x0 = (int)(APP_RHYTHM_CX + 0.5f) - width / 2;
+    const int y0 = (int)APP_RHYTHM_COUNTER_Y;
+    for (int i = 0; i < len; ++i) {
+        const uint8_t *glyph = time_glyph(text[i]);
+        if (!glyph) {
+            continue;
+        }
+        const uint16_t color = i < base_len ? main_color : tag_faded;
+        const int gx = x0 + i * advance;
+        for (int row = 0; row < 7; ++row) {
+            const uint8_t bits = glyph[row];
+            if (!bits) {
+                continue;
+            }
+            for (int col = 0; col < 5; ++col) {
+                if (bits & (1u << (4 - col))) {
+                    fill_rect(clip, gx + col * scale, y0 + row * scale,
+                              gx + col * scale + scale - 1, y0 + row * scale + scale - 1,
+                              color);
+                }
+            }
+        }
+    }
+}
+
 static void draw_player(canvas_clip_t *clip, const struct app_rhythm *state)
 {
     if (state->bg_cache == NULL) {
-        draw_wash(clip, state->cover_track);
+        draw_wash(clip, state->cover_track, 256u);
         draw_ring(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_STRING_BASE_R, 0.5f,
                   rgb(28, 32, 52));
         draw_ring_soft(clip, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_BOWL_R,
@@ -1916,7 +2240,7 @@ static void draw_player(canvas_clip_t *clip, const struct app_rhythm *state)
     draw_strings(clip, state);
     draw_progress_arc(clip, state->progress);
     if (state->bg_cache == NULL) {
-        draw_cover(clip, state, state->cover_track);
+        draw_cover(clip, state, state->cover_track, 256u);
         draw_center_button(clip, state->playing_drawn, state->btn_lit_drawn == 1);
     }
     draw_time_text(clip, state->time_drawn);
@@ -1974,12 +2298,12 @@ static void build_player_bg(struct app_rhythm *state)
         .height = APP_RHYTHM_FIELD_H,
     };
     fill_field(&full);
-    draw_wash(&full, state->cover_track);
+    draw_wash(&full, state->cover_track, 256u);
     draw_ring(&full, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_STRING_BASE_R, 0.5f,
               rgb(28, 32, 52));
     draw_ring_soft(&full, APP_RHYTHM_CX, APP_RHYTHM_CY, APP_RHYTHM_BOWL_R,
                    APP_RHYTHM_PROGRESS_HALF_W, APP_RHYTHM_PROGRESS_SOFT, rgb(28, 32, 52));
-    draw_cover(&full, state, state->cover_track);
+    draw_cover(&full, state, state->cover_track, 256u);
     draw_center_button(&full, state->playing_drawn, state->btn_lit_drawn == 1);
     state->bg_track = state->cover_track;
     state->bg_ready = true;
@@ -2023,9 +2347,18 @@ static void canvas_draw(const esp_gsp_canvas_surface_t *surface, void *user_ctx)
         }
         draw_player(&clip, state);
     } else {
+        /* The cover disc is the same fixed circle on both pages, so drawing it
+         * here from the same cover table keeps it still across a page turn; on
+         * this page it is dimmed to a backdrop layer behind the bowl. */
         fill_field(&clip);
+        draw_wash(&clip, state->cover_track, APP_RHYTHM_GAME_WASH_OPACITY);
+        draw_cover(&clip, state, state->cover_track, APP_RHYTHM_GAME_COVER_OPACITY);
+        draw_combo_counter(&clip, state->combo_base_drawn, state->combo_gain_drawn,
+                           state->combo_gain_alpha_drawn, state->combo_heat_drawn);
         draw_bowl(&clip, &state->draw);
         draw_ball(&clip, state->draw.ball_x, state->draw.ball_y);
+        draw_hit_fx(&clip, state);
+        draw_miss_fx(&clip, state);
     }
     if (state->card_drawn) {
         draw_card(&clip, state->volume_drawn);
@@ -2208,6 +2541,14 @@ static gsp_rect_t cover_bounds(void)
     const float reach = APP_RHYTHM_COVER_R + 2.0f;
     return bounds_rect(APP_RHYTHM_CX - reach, APP_RHYTHM_CY - reach, APP_RHYTHM_CX + reach,
                        APP_RHYTHM_CY + reach);
+}
+
+static gsp_rect_t combo_bounds(void)
+{
+    /* Wide enough for the longest faded form "999+9" (5 glyphs). */
+    return bounds_rect(APP_RHYTHM_CX - 56.0f, APP_RHYTHM_COUNTER_Y - 2.0f,
+                       APP_RHYTHM_CX + 56.0f,
+                       APP_RHYTHM_COUNTER_Y + 7.0f * APP_RHYTHM_COUNTER_PX + 2.0f);
 }
 
 /* Re-rasterises one text line only when its string changes. */
@@ -2737,9 +3078,10 @@ static void player_sync(struct app_rhythm *state, int64_t now_us, float dt)
     const uint32_t key = cover_key(media);
     if (key != state->cover_track) {
         state->cover_track = key;
-        if (shown) {
-            invalidate(state, wash_bounds());
-        }
+        state->bg_ready = false;
+        /* The wash and cover are drawn on both pages, so a track change dirties
+         * their circle whether the player or the game is on screen. */
+        invalidate(state, wash_bounds());
     }
     char time_text[24];
     const uint32_t pos_ms = media->duration_ms > 0
@@ -2786,9 +3128,9 @@ static void player_sync(struct app_rhythm *state, int64_t now_us, float dt)
     if (cover_gen != state->cover_gen_seen) {
         state->cover_gen_seen = cover_gen;
         state->bg_ready = false;
-        if (shown) {
-            invalidate(state, cover_bounds());
-        }
+        /* Album art arrives on both pages: the game page shows the same cover
+         * disc behind the bowl. */
+        invalidate(state, cover_bounds());
     }
     if (media->playing != state->playing_drawn) {
         state->playing_drawn = media->playing;
@@ -2834,6 +3176,20 @@ static void player_sync(struct app_rhythm *state, int64_t now_us, float dt)
         if (to_player) {
             /* The ball is the game's: it has to go before the controls arrive. */
             invalidate(state, ball_bounds(state->draw.ball_x, state->draw.ball_y));
+            if (state->hit_fx) {
+                /* A live spark can reach outside the ball's box; clear all of it
+                 * before the player page paints over the field. */
+                const float reach = APP_RHYTHM_HIT_FX_R + 8.0f;
+                invalidate(state,
+                           bounds_rect(state->hit_fx_x - reach, state->hit_fx_y - reach,
+                                       state->hit_fx_x + reach, state->hit_fx_y + reach));
+            }
+            if (state->miss_fx) {
+                const float reach = APP_RHYTHM_MISS_FX_R + 2.0f;
+                invalidate(state,
+                           bounds_rect(state->miss_fx_x - reach, state->miss_fx_y - reach,
+                                       state->miss_fx_x + reach, state->miss_fx_y + reach));
+            }
             invalidate(state, player_widget_rect());
             invalidate(state, arc_ring_rect());
             invalidate(state, time_bounds());
@@ -2861,7 +3217,13 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
     struct app_rhythm *state = ctx;
     if (state->shake_pending) {
         state->shake_pending = false;
-        if (state->media.connected && state->player && state->player->next) {
+        /* Shake-to-next only belongs to the player page. The game is steered by
+         * tilting the device, and a quick catch swing has the same two-peak
+         * acceleration signature as a shake, so acting on it while the game is
+         * on screen skipped tracks mid-rally. A shake on the game page is
+         * dropped rather than queued: it must not skip a track later either. */
+        if (state->page_player && state->media.connected && state->player &&
+            state->player->next) {
             state->player->next();
             ESP_LOGI(TAG, "transport next (shake)");
         }
@@ -2903,11 +3265,113 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
     app_rhythm_model_step(&state->model, dt);
     memcpy(&state->draw, &state->model, sizeof(state->draw));
 
-    /* The flash is lit ink like the needles, so it dirties the same rectangle. */
+    /* Catch spark: the model reports at most one real catch per tick. It is a
+     * game-page effect, so catches that happen while the player page is up are
+     * dropped instead of appearing when the user swipes back. */
+    if (state->page_player && state->page_drawn) {
+        state->hit_fx = false;
+    } else if (state->model.hit) {
+        state->hit_fx = true;
+        state->hit_fx_x = state->model.hit_x;
+        state->hit_fx_y = state->model.hit_y;
+        state->hit_fx_age = 0.0f;
+        state->hit_fx_power = state->model.hit_power;
+        state->hit_fx_sweet = state->model.sweet;
+    } else if (state->hit_fx) {
+        state->hit_fx_age += dt;
+        if (state->hit_fx_age >= APP_RHYTHM_HIT_FX_S) {
+            state->hit_fx = false;
+        }
+    }
+    state->hit_fx_drawn = state->hit_fx;
+    state->hit_fx_drawn_x = state->hit_fx_x;
+    state->hit_fx_drawn_y = state->hit_fx_y;
+    state->hit_fx_drawn_age = state->hit_fx_age;
+    state->hit_fx_drawn_power = state->hit_fx_power;
+    state->hit_fx_drawn_sweet = state->hit_fx_sweet;
+
+    /* Break burst: same game-page-only rule as the catch spark. The model reports
+     * a non-arc contact only when it actually cleared a live combo. */
+    if (state->page_player && state->page_drawn) {
+        state->miss_fx = false;
+    } else if (state->model.combo_reset) {
+        state->miss_fx = true;
+        state->miss_fx_x = state->model.reset_x;
+        state->miss_fx_y = state->model.reset_y;
+        state->miss_fx_age = 0.0f;
+        state->miss_fx_combo = state->model.reset_combo;
+    } else if (state->miss_fx) {
+        state->miss_fx_age += dt;
+        if (state->miss_fx_age >= APP_RHYTHM_MISS_FX_S) {
+            state->miss_fx = false;
+        }
+    }
+    state->miss_fx_drawn = state->miss_fx;
+    state->miss_fx_drawn_x = state->miss_fx_x;
+    state->miss_fx_drawn_y = state->miss_fx_y;
+    state->miss_fx_drawn_age = state->miss_fx_age;
+    state->miss_fx_drawn_combo = state->miss_fx_combo;
+
+    /* The flash is lit ink like the needles, so it dirties the same rectangle.
+     * A change of combo also recolours the rim arc, which lives in the same box. */
     const bool flash_moved = state->model.flash != state->flash_drawn;
     state->flash_drawn = state->model.flash;
+    const int combo_now = state->model.combo > 999 ? 999 : state->model.combo;
+    const bool combo_moved = combo_now != state->combo_heat_drawn;
+    state->combo_heat_drawn = combo_now;
 
-    bool needles_moved = arc_moved || flash_moved;
+    /* Counter: a catch shows the gain as a fading "+k" tag next to the old count
+     * ("n+k"); once the tag has faded the count rolls over to the new total. A
+     * non-arc contact drops the display straight to zero. The fade alpha is
+     * quantised so the small counter rect is only dirtied when the level changes. */
+    bool counter_changed = false;
+    if (combo_now < state->combo_prev) {
+        if (state->combo_base != 0 || state->combo_gain != 0) {
+            state->combo_base = 0;
+            state->combo_gain = 0;
+            state->combo_gain_age = 0.0f;
+            counter_changed = true;
+        }
+    } else if (combo_now > state->combo_prev) {
+        state->combo_base = state->combo_prev;
+        state->combo_gain = combo_now - state->combo_prev;
+        state->combo_gain_age = 0.0f;
+        counter_changed = true;
+    } else if (state->combo_gain > 0) {
+        state->combo_gain_age += dt;
+        if (state->combo_gain_age >= APP_RHYTHM_GAIN_FADE_S) {
+            state->combo_base = combo_now;
+            state->combo_gain = 0;
+            state->combo_gain_age = 0.0f;
+            counter_changed = true;
+        }
+    } else if (state->combo_base != combo_now) {
+        state->combo_base = combo_now;
+        counter_changed = true;
+    }
+    state->combo_prev = combo_now;
+    uint32_t gain_alpha = 0;
+    if (state->combo_gain > 0) {
+        float remaining = 1.0f - state->combo_gain_age / APP_RHYTHM_GAIN_FADE_S;
+        remaining = remaining < 0.0f ? 0.0f : remaining;
+        int level = (int)ceilf(remaining * (float)APP_RHYTHM_GAIN_FADE_STEPS);
+        if (level < 1) {
+            level = 1;
+        } else if (level > APP_RHYTHM_GAIN_FADE_STEPS) {
+            level = APP_RHYTHM_GAIN_FADE_STEPS;
+        }
+        gain_alpha = (uint32_t)((level * 255) / APP_RHYTHM_GAIN_FADE_STEPS);
+    }
+    if (state->combo_base != state->combo_base_drawn ||
+        state->combo_gain != state->combo_gain_drawn ||
+        gain_alpha != state->combo_gain_alpha_drawn) {
+        counter_changed = true;
+    }
+    state->combo_base_drawn = state->combo_base;
+    state->combo_gain_drawn = state->combo_gain;
+    state->combo_gain_alpha_drawn = gain_alpha;
+
+    bool needles_moved = arc_moved || flash_moved || combo_moved;
     for (int i = 0; i < APP_RHYTHM_BANDS; ++i) {
         if (fabsf(state->model.radius[i] - state->radius_cache[i]) >= 0.25f) {
             needles_moved = true;
@@ -2916,7 +3380,21 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
     }
 
     const gsp_rect_t needle_now = needle_bounds(&state->model);
-    const gsp_rect_t ball_now = ball_bounds(state->model.ball_x, state->model.ball_y);
+    gsp_rect_t ball_now = ball_bounds(state->model.ball_x, state->model.ball_y);
+    if (state->hit_fx) {
+        /* The spark ring reaches this far from the strike point; its box rides
+         * along with the ball's damage window so it never costs a second present. */
+        const float reach = APP_RHYTHM_HIT_FX_R + 8.0f;
+        ball_now = rect_union(ball_now,
+                              bounds_rect(state->hit_fx_x - reach, state->hit_fx_y - reach,
+                                          state->hit_fx_x + reach, state->hit_fx_y + reach));
+    }
+    if (state->miss_fx) {
+        const float reach = APP_RHYTHM_MISS_FX_R + 2.0f;
+        ball_now = rect_union(ball_now,
+                              bounds_rect(state->miss_fx_x - reach, state->miss_fx_y - reach,
+                                          state->miss_fx_x + reach, state->miss_fx_y + reach));
+    }
     state->needle_damage[state->damage_next] = needle_now;
     state->ball_damage[state->damage_next] = ball_now;
     if (state->damage_filled < APP_RHYTHM_DAMAGE_FRAMES) {
@@ -2949,6 +3427,24 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
      * steps while that page is up, which is how the game page finds the ball where
      * it would have got to. */
     if (!state->page_drawn) {
+        /* The counter rect rides with the ball's submission when merging wastes
+         * little, so a counter repaint never costs a second present on its own. */
+        const gsp_rect_t counter_rect = combo_bounds();
+        bool counter_merged = false;
+        if (counter_changed) {
+            const gsp_rect_t merged = rect_union(ball_union, counter_rect);
+            const int32_t merged_px =
+                (int32_t)(merged.x2 - merged.x1) * (int32_t)(merged.y2 - merged.y1);
+            const int32_t used_px =
+                (int32_t)(ball_union.x2 - ball_union.x1) *
+                    (int32_t)(ball_union.y2 - ball_union.y1) +
+                (int32_t)(counter_rect.x2 - counter_rect.x1) *
+                    (int32_t)(counter_rect.y2 - counter_rect.y1);
+            if (merged_px - used_px <= APP_RHYTHM_MERGE_WASTE_PX) {
+                ball_union = merged;
+                counter_merged = true;
+            }
+        }
         if (needles_moved) {
             const gsp_rect_t both = rect_union(needle, ball_union);
             const int32_t both_px =
@@ -2965,6 +3461,9 @@ static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
             }
         } else {
             invalidate(state, ball_union);
+        }
+        if (counter_changed && !counter_merged) {
+            invalidate(state, counter_rect);
         }
     }
     /* The page's own controls are never merged with the field: they sit inside the

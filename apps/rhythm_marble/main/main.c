@@ -42,19 +42,21 @@ static volatile app_rhythm_handle_t s_shake_target;
 
 /* Shake-to-next: bsp_imu_get_accel reports g including gravity. Subtracting a
  * slow low-pass copy of the vector leaves linear acceleration, so a shake shows
- * up as |a - gravity| peaks whichever way the device is held. Requiring the raw
- * magnitude to alternate between > 1.7 g and < 0.45 g missed real hand shakes,
- * whose trough rarely drops near free fall. Two peaks, each counted only after
- * the signal has fallen back, inside 1.2 s skip one track: a light back-and-forth
- * shake is enough, while a single lift, tilt or knock still gives only one bump.
- * A cooldown keeps one shake from skipping several. */
-#define SHAKE_GRAVITY_ALPHA 0.06f /* ~0.3 s at 50 Hz: follows tilt, not a shake */
-#define SHAKE_PEAK_G 0.55f
-#define SHAKE_RELEASE_G 0.22f
-#define SHAKE_MIN_GAP_US 130000 /* two swings cannot peak faster than ~7 Hz */
-#define SHAKE_WINDOW_US 1200000
-#define SHAKE_PEAKS 2
-#define SHAKE_COOLDOWN_US 2000000
+ * up as |a - gravity| peaks whichever way the device is held. Peaks are found as
+ * local maxima of the 50 Hz sample stream instead of by a drop-below-threshold
+ * hysteresis: a real shake can cross zero between two 20 ms samples, so requiring
+ * the swing to fall back under a fixed release level missed most crossings and a
+ * sequence never counted past its first peak. A peak is a sample larger than the
+ * two around it, at least 0.35 g and at least 100 ms after the last counted one.
+ * A full shake is one back-and-forth (two peaks); skipping needs three full
+ * shakes (six peaks) inside 4.2 s, and the cooldown keeps one shake from
+ * skipping several. */
+#define SHAKE_GRAVITY_ALPHA 0.05f /* ~0.4 s at 50 Hz: follows tilt, not a shake */
+#define SHAKE_PEAK_G 0.35f
+#define SHAKE_MIN_GAP_US 100000
+#define SHAKE_WINDOW_US 4200000
+#define SHAKE_SWINGS 6 /* three complete back-and-forth shakes */
+#define SHAKE_COOLDOWN_US 2500000
 
 static void tilt_task(void *arg)
 {
@@ -63,10 +65,12 @@ static void tilt_task(void *arg)
     float gravity_y = 0.0f;
     float gravity_z = 1.0f;
     bool gravity_primed = false;
-    int shake_peaks = 0;
+    int shake_swings = 0;
     int64_t shake_start_us = 0;
     int64_t last_peak_us = 0;
-    bool shake_above = false;
+    float shake_prev1 = 0.0f;
+    float shake_prev2 = 0.0f;
+    bool shake_primed = false;
     int64_t cooldown_until_us = esp_timer_get_time() + 3000000;
     for (;;) {
         float ax = 0.0f;
@@ -105,31 +109,34 @@ static void tilt_task(void *arg)
             const float swing = sqrtf(lx * lx + ly * ly + lz * lz);
 
             const int64_t now = esp_timer_get_time();
-            if (swing <= SHAKE_RELEASE_G) {
-                shake_above = false;
-            } else if (swing >= SHAKE_PEAK_G && !shake_above) {
-                shake_above = true;
-                if (now >= cooldown_until_us && now - last_peak_us >= SHAKE_MIN_GAP_US) {
-                    last_peak_us = now;
-                    if (shake_peaks == 0 || now - shake_start_us > SHAKE_WINDOW_US) {
-                        shake_peaks = 0;
-                        shake_start_us = now;
-                    }
-                    ++shake_peaks;
-                    if (shake_peaks == 1) {
-                        ESP_LOGI(TAG, "shake gesture (peak %.2f g)", swing);
-                    }
-                    if (shake_peaks >= SHAKE_PEAKS) {
-                        shake_peaks = 0;
-                        cooldown_until_us = now + SHAKE_COOLDOWN_US;
-                        app_rhythm_handle_t rhythm = s_shake_target;
-                        if (rhythm != NULL) {
-                            app_rhythm_shake(rhythm);
-                            ESP_LOGI(TAG, "shake detected (%.2f g)", swing);
-                        }
+            const bool peak = shake_primed && shake_prev1 > shake_prev2 &&
+                              shake_prev1 >= swing && shake_prev1 >= SHAKE_PEAK_G;
+            if (peak && now >= cooldown_until_us && now - last_peak_us >= SHAKE_MIN_GAP_US) {
+                last_peak_us = now;
+                if (shake_swings == 0 || now - shake_start_us > SHAKE_WINDOW_US) {
+                    shake_swings = 0;
+                    shake_start_us = now;
+                }
+                ++shake_swings;
+                if (shake_swings == 1) {
+                    ESP_LOGI(TAG, "shake gesture (peak %.2f g)", shake_prev1);
+                } else {
+                    ESP_LOGI(TAG, "shake swing %d/%d (%.2f g)", shake_swings, SHAKE_SWINGS,
+                             shake_prev1);
+                }
+                if (shake_swings >= SHAKE_SWINGS) {
+                    shake_swings = 0;
+                    cooldown_until_us = now + SHAKE_COOLDOWN_US;
+                    app_rhythm_handle_t rhythm = s_shake_target;
+                    if (rhythm != NULL) {
+                        app_rhythm_shake(rhythm);
+                        ESP_LOGI(TAG, "shake detected (%.2f g)", shake_prev1);
                     }
                 }
             }
+            shake_prev2 = shake_prev1;
+            shake_prev1 = swing;
+            shake_primed = true;
         } else {
             s_tilt_valid = false;
         }
