@@ -197,11 +197,13 @@ strings instead of a bar ring. Each string is a closed curve
 
 with coprime harmonics so it closes on itself: the main string uses (3, 5) in
 cyan with a white core, the companion (4, 7) in violet, and the treble string
-(6, 9) in pink. The amplitude follows the mean band energy of one third of the
-spectrum — low (bands 0..10), mid (11..27), high (28..47) — through a
-fast-attack (45 ms) / slow-release (320 ms) envelope that returns to zero when the
-producer has no audio, while an amplitude floor of 0.035 keeps the ring breathing
-at rest. Phases advance on the tick clock and speed up by up to 50% with energy.
+(6, 9) in pink. The amplitude follows the energy of one third of the
+spectrum — low (bands 0..10), mid (11..27), high (28..47) — computed as a blend
+of the group average and its loudest band (45% peak) raised to a 1.35 contrast
+curve, through a fast-attack (15 ms) / short-release (160 ms) envelope that
+returns to zero when the producer has no audio, while an amplitude floor of
+0.035 keeps the ring breathing at rest. Phases advance on the tick clock and
+speed up by up to 75% with energy.
 The glow is a 9-tap radial profile added over the backdrop; a precomputed 280x280
 polar lookup (radius in 1/16 px, angle at 16 steps per degree) keeps the per-frame
 pass free of `sqrt` and `atan2`. Each tick freezes the curve at 4 samples per
@@ -214,13 +216,13 @@ costs a single table lookup and add.
 The player backdrop (gradient field, track wash, dim base circle at 116 px and the
 dim track of the progress rim) is prerendered once per track into a 480x480 PSRAM
 cache; the draw callback starts each clip with a row copy from that cache instead
-of recomputing the gradient and wash per pixel. Each tick submits four
-non-overlapping dirty rectangles — top and bottom caps, plus left and right
-strips — that hug the annulus slice `[span_rlo, span_rhi]` the live amplitudes
-currently occupy (fitted analytically from `sqrt(rhi^2 - dy^2)` and
-`sqrt(rlo^2 - dy^2)`). Together they cover every angle of the ring (all four
-arcs), cost far less area than the old 280x280 bounding square, and stay clear
-of the progress arc on `BOWL_R`.
+of recomputing the gradient and wash per pixel. Each tick submits a single
+dirty rectangle covering the active string band: the rows the live radial span
+`[span_rlo, span_rhi]` occupies, as wide as the outer radius that tick. One
+rectangle keeps the GRAM transfer a contiguous top-to-bottom pass; splitting
+the band into cap and side rectangles saved area but the panel has no TE sync,
+so the pieces reached GRAM out of order and showed a horizontal seam across the
+cover disc and upper strings.
 
 A pull from the top edge opens the volume card on the player page. Any pointer
 sample on the slider restarts its idle timer; a touch outside the slider or

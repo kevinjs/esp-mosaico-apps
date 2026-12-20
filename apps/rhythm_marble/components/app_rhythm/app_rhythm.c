@@ -88,8 +88,14 @@ static const char *TAG = "app.rhythm";
 #define APP_RHYTHM_STRING_GLOW_HALF 4.5f
 #define APP_RHYTHM_STRING_GLOW_SPAN 72
 #define APP_RHYTHM_STRING_GLOW_TABLE (2 * APP_RHYTHM_STRING_GLOW_SPAN + 1)
-#define APP_RHYTHM_STRING_ATTACK_S 0.045f
-#define APP_RHYTHM_STRING_RELEASE_S 0.32f
+#define APP_RHYTHM_STRING_ATTACK_S 0.015f
+#define APP_RHYTHM_STRING_RELEASE_S 0.16f
+/* Beat response: blend the group average with its loudest band, expand the
+ * contrast of the resulting 0..1 energy, and let energy speed the phases up
+ * by up to 75%. */
+#define APP_RHYTHM_STRING_PEAK_MIX 0.45f
+#define APP_RHYTHM_STRING_CONTRAST 1.35f
+#define APP_RHYTHM_STRING_SPEED_GAIN 0.75f
 /* The progress ring is wider than the old 4.4 px stroke and its edge fades
  * over APP_RHYTHM_PROGRESS_SOFT pixels on each side with a smoothstep profile.
  * The wider, softer edge hides the sub-pixel steps of the head as it advances
@@ -1158,7 +1164,6 @@ static void strings_build_spans(struct app_rhythm *state, int rlo16, int rhi16)
     }
     state->span_rlo = rlo;
     state->span_rhi = rhi;
-    const float ox = APP_RHYTHM_CX - APP_RHYTHM_STRING_REACH;
     const float oy = APP_RHYTHM_CY - APP_RHYTHM_STRING_REACH;
     const float rlo_sq = rlo * rlo;
     const float rhi_sq = rhi * rhi;
@@ -1280,11 +1285,21 @@ static void strings_step(struct app_rhythm *state, const float *bands, bool acti
         float target = 0.0f;
         if (active) {
             float sum = 0.0f;
+            float peak = 0.0f;
             for (int b = first[s]; b < last[s]; ++b) {
-                sum += bands[b];
+                float v = bands[b];
+                v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+                sum += v;
+                if (v > peak) {
+                    peak = v;
+                }
             }
-            target = sum / (float)(last[s] - first[s]);
-            target = target < 0.0f ? 0.0f : (target > 1.0f ? 1.0f : target);
+            const float mean = sum / (float)(last[s] - first[s]);
+            /* The average carries the overall level; mixing in the loudest band
+             * of the group lets a kick or a snare punch the curve on the beat
+             * that produced it instead of being diluted across the group. */
+            target = mean + (peak - mean) * APP_RHYTHM_STRING_PEAK_MIX;
+            target = powf(target, APP_RHYTHM_STRING_CONTRAST);
         }
         float env = state->string_energy[s];
         const float tau = target > env ? APP_RHYTHM_STRING_ATTACK_S : APP_RHYTHM_STRING_RELEASE_S;
@@ -1293,7 +1308,7 @@ static void strings_step(struct app_rhythm *state, const float *bands, bool acti
             env = 0.0f;
         }
         state->string_energy[s] = env;
-        const float speed = 1.0f + 0.5f * env;
+        const float speed = 1.0f + APP_RHYTHM_STRING_SPEED_GAIN * env;
         const float speeds[2] = {k_string_defs[s].speed1, k_string_defs[s].speed2};
         for (int j = 0; j < 2; ++j) {
             float p = state->string_phase[s][j] + speeds[j] * speed * dt;
@@ -2124,12 +2139,14 @@ static gsp_rect_t player_widget_rect(void)
     return bounds_rect(APP_RHYTHM_CX - 176.0f, 12.0f, APP_RHYTHM_CX + 176.0f, 430.0f);
 }
 
-/* Submits the dirty rectangles for the live string band. One bounding square
- * wastes most of its area on the empty middle and corners; four rectangles
- * (top, bottom, left, right) hug the current radial span [span_rlo, span_rhi]
- * instead, with the split height chosen to minimise the covered area. They
- * partition the plane without overlap so no string pixel is drawn twice, and
- * each stays small enough to fit in a single renderer tile. */
+/* Submits the dirty rectangle for the live string band: one rectangle around
+ * the current radial span [span_rlo, span_rhi], from the first active span row
+ * to the last and as wide as the outer radius on this tick. A single rectangle
+ * per tick keeps the panel update one contiguous top-to-bottom pass. The
+ * earlier four-rectangle split (caps + side strips) saved area, but the
+ * GRAM panel has no TE sync: the presenter writes dirty areas in submission
+ * order, so the caps and side strips reached GRAM at different times and left
+ * a horizontal seam across the cover disc and the upper strings. */
 static void invalidate_strings(struct app_rhythm *state)
 {
     if (state->spans == NULL) {
@@ -2146,108 +2163,37 @@ static void invalidate_strings(struct app_rhythm *state)
     const int by0 = (int)(cy - APP_RHYTHM_STRING_REACH);
     const int bx1 = bx0 + APP_RHYTHM_STRING_BOX;
     const int by1 = by0 + APP_RHYTHM_STRING_BOX;
-    int ry0 = by0 + state->string_row0;
-    int ry1 = by0 + state->string_row1;
-    if (ry0 < by0) {
-        ry0 = by0;
+    int y0 = by0 + state->string_row0;
+    int y1 = by0 + state->string_row1;
+    if (y0 < by0) {
+        y0 = by0;
     }
-    if (ry1 > by1) {
-        ry1 = by1;
+    if (y1 > by1) {
+        y1 = by1;
     }
-    if (ry1 <= ry0) {
+    if (y1 <= y0) {
         return;
     }
-    /* Split height: the top/bottom caps take rows with |dy| >= s, the side
-     * rectangles take |dy| < s. s = 0.77 * rlo keeps both caps within one
-     * tile and leaves the side rectangles narrow. */
-    const int y1_raw = (int)floorf(cy - rlo * 0.77f);
-    const int y2_raw = (int)ceilf(cy + rlo * 0.77f);
-    const int y1 = y1_raw < ry0 ? ry0 : (y1_raw > ry1 ? ry1 : y1_raw);
-    const int y2 = y2_raw < y1 ? y1 : (y2_raw > ry1 ? ry1 : y2_raw);
-    if (y1 > ry0) {
-        float dmin = cy - (float)y1 + 0.5f;
-        if (dmin < 0.0f) {
-            dmin = 0.0f;
-        }
-        const float w = sqrtf(rhi * rhi - dmin * dmin) + 1.0f;
-        int x0 = (int)floorf(cx - w);
-        int x1 = (int)ceilf(cx + w);
-        if (x0 < bx0) {
-            x0 = bx0;
-        }
-        if (x1 > bx1) {
-            x1 = bx1;
-        }
-        if (x1 > x0) {
-            invalidate(state, (gsp_rect_t) {
-                                  .x1 = (int16_t)x0,
-                                  .y1 = (int16_t)ry0,
-                                  .x2 = (int16_t)x1,
-                                  .y2 = (int16_t)y1,
-                              });
-        }
+    /* One pixel of slack past the outer radius keeps the span's conservative
+     * column runs inside the rectangle. */
+    const int half = (int)ceilf(rhi) + 1;
+    int x0 = (int)cx - half;
+    int x1 = (int)cx + half;
+    if (x0 < bx0) {
+        x0 = bx0;
     }
-    if (y2 < ry1) {
-        float dmin = (float)y2 + 0.5f - cy;
-        if (dmin < 0.0f) {
-            dmin = 0.0f;
-        }
-        const float w = sqrtf(rhi * rhi - dmin * dmin) + 1.0f;
-        int x0 = (int)floorf(cx - w);
-        int x1 = (int)ceilf(cx + w);
-        if (x0 < bx0) {
-            x0 = bx0;
-        }
-        if (x1 > bx1) {
-            x1 = bx1;
-        }
-        if (x1 > x0) {
-            invalidate(state, (gsp_rect_t) {
-                                  .x1 = (int16_t)x0,
-                                  .y1 = (int16_t)y2,
-                                  .x2 = (int16_t)x1,
-                                  .y2 = (int16_t)ry1,
-                              });
-        }
+    if (x1 > bx1) {
+        x1 = bx1;
     }
-    if (y2 > y1) {
-        const float d1 = fabsf((float)y1 + 0.5f - cy);
-        const float d2 = fabsf((float)y2 - 0.5f - cy);
-        const float dmax = d1 > d2 ? d1 : d2;
-        float l2 = rlo * rlo - dmax * dmax;
-        float l = l2 > 0.0f ? sqrtf(l2) : 0.0f;
-        l -= 1.0f;
-        if (l < 0.0f) {
-            l = 0.0f;
-        }
-        int lx_end = (int)floorf(cx - l - 0.5f) + 1;
-        int rx_start = (int)ceilf(cx + l - 0.5f);
-        if (lx_end > bx1) {
-            lx_end = bx1;
-        }
-        if (rx_start < bx0) {
-            rx_start = bx0;
-        }
-        if (rx_start < lx_end) {
-            rx_start = lx_end;
-        }
-        if (lx_end > bx0) {
-            invalidate(state, (gsp_rect_t) {
-                                  .x1 = (int16_t)bx0,
-                                  .y1 = (int16_t)y1,
-                                  .x2 = (int16_t)lx_end,
-                                  .y2 = (int16_t)y2,
-                              });
-        }
-        if (bx1 > rx_start) {
-            invalidate(state, (gsp_rect_t) {
-                                  .x1 = (int16_t)rx_start,
-                                  .y1 = (int16_t)y1,
-                                  .x2 = (int16_t)bx1,
-                                  .y2 = (int16_t)y2,
-                              });
-        }
+    if (x1 <= x0) {
+        return;
     }
+    invalidate(state, (gsp_rect_t) {
+                          .x1 = (int16_t)x0,
+                          .y1 = (int16_t)y0,
+                          .x2 = (int16_t)x1,
+                          .y2 = (int16_t)y1,
+                      });
 }
 
 static gsp_rect_t wash_bounds(void)
