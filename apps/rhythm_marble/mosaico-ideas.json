@@ -1,0 +1,33 @@
+{
+  "schema": "mosaico-ideas/project-release/1",
+  "project": {
+    "title": "音乐律动小球",
+    "content_type": "software",
+    "category_id": 26,
+    "boards": ["battery"],
+    "tags": ["音乐", "游戏", "蓝牙", "律动"],
+    "external_links": []
+  },
+  "firmware": "build/rhythm_marble-system-update.irisfw",
+  "website": {
+    "readme": "README.md",
+    "covers": ["cover.png"],
+    "resources": [],
+    "attachments": []
+  },
+  "device": {
+    "default_locale": "zh-CN",
+    "presentations": {
+      "zh-CN": {
+        "name": "音乐律动小球",
+        "description": "随音乐律动弹跳的小球游戏：倾斜设备移动可动圆弧接球，连续命中黄区得分，蓝牙播放手机音乐并显示专辑封面。",
+        "font": "components/app_rhythm/assets/font-cjk.ttf"
+      },
+      "en": {
+        "name": "Rhythm Marble",
+        "description": "A marble that bounces to your music. Tilt the device to aim the needle arc, chain sweet-zone catches for bonus points, and play Bluetooth audio with album art.",
+        "font": "components/app_rhythm/assets/font-cjk.ttf"
+      }
+    }
+  }
+}
