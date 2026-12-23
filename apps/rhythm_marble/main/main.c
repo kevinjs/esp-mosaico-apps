@@ -30,33 +30,46 @@ static const char *TAG = "rhythm_marble";
  * and the fan holds its last angle instead of spinning. */
 #define APP_TILT_MIN_G 0.45f
 /* The IMU is sampled off the render task: one accelerometer burst takes about
- * 1.1 ms on the shared I2C bus, so at 20 ms it costs ~5% of a core and never
- * sits in a frame. The task also runs below the render task's priority, so a
- * sample cannot preempt a frame it would only lengthen. */
-#define APP_TILT_PERIOD_MS 20
+ * 1.1 ms on the shared I2C bus, so at 10 ms it costs ~10% of core 0 and never
+ * sits in a frame. The task runs below the render task's priority, and the
+ * accelerometer is driven at 200 Hz so a finger tap (a 10-40 ms impulse on the
+ * screen-normal axis) still shows up in the 100 Hz sample stream. */
+#define APP_TILT_PERIOD_MS 10
 #define APP_TILT_TASK_PRIO 3
 
 static volatile float s_tilt_deg;
 static volatile bool s_tilt_valid;
-static volatile app_rhythm_handle_t s_shake_target;
+static volatile app_rhythm_handle_t s_gesture_target;
 
-/* Shake-to-next: bsp_imu_get_accel reports g including gravity. Subtracting a
- * slow low-pass copy of the vector leaves linear acceleration, so a shake shows
- * up as |a - gravity| peaks whichever way the device is held. Peaks are found as
- * local maxima of the 50 Hz sample stream instead of by a drop-below-threshold
- * hysteresis: a real shake can cross zero between two 20 ms samples, so requiring
- * the swing to fall back under a fixed release level missed most crossings and a
- * sequence never counted past its first peak. A peak is a sample larger than the
- * two around it, at least 0.35 g and at least 100 ms after the last counted one.
- * A full shake is one back-and-forth (two peaks); skipping needs three full
- * shakes (six peaks) inside 4.2 s, and the cooldown keeps one shake from
- * skipping several. */
-#define SHAKE_GRAVITY_ALPHA 0.05f /* ~0.4 s at 50 Hz: follows tilt, not a shake */
-#define SHAKE_PEAK_G 0.35f
-#define SHAKE_MIN_GAP_US 100000
-#define SHAKE_WINDOW_US 4200000
-#define SHAKE_SWINGS 6 /* three complete back-and-forth shakes */
-#define SHAKE_COOLDOWN_US 2500000
+/* Tap gestures: two quick taps on the back of the device skip to the next
+ * track, three taps go back to the previous one. A finger tap is a short
+ * impulse on the linear acceleration; tapping the centre of the back excites
+ * mostly z, while tapping off-centre adds rotation, so the z share is only a
+ * light preference rather than a requirement. The first tap only arms when the
+ * device has been still for a while and the motion decays back under the quiet
+ * level between taps. The gesture is decided after the tap sequence settles
+ * quiet for TAP_SEQUENCE_END_US, so a third tap is not mistaken for the end of
+ * a double tap. Walking with the device in hand keeps the linear acceleration
+ * above the quiet level and never gives the quiet stretches, so it cannot arm
+ * the detector; a single bump or set-down has no second impulse. (A one-shot
+ * "two fingers at once" tap is just one impulse and cannot be told apart from
+ * any bump, so the gestures are tap patterns.) */
+#define TAP_GRAVITY_ALPHA 0.03f /* ~0.33 s at 100 Hz: follows tilt, not a tap */
+#define TAP_PEAK_G 0.25f        /* impulse height on the linear acceleration */
+#define TAP_QUIET_G 0.15f       /* below this the device counts as still */
+#define TAP_Z_SHARE 0.25f       /* light preference for the screen normal */
+#define TAP_QUIET_BEFORE_US 120000
+#define TAP_QUIET_BETWEEN_US 40000
+#define TAP_MIN_GAP_US 90000
+#define TAP_MAX_GAP_US 600000
+#define TAP_SEQUENCE_END_US 250000 /* quiet after the last tap commits the gesture */
+#define TAP_STALE_US 800000        /* still moving this long after a tap: drop it */
+#define TAP_COOLDOWN_US 1200000
+
+enum tap_state {
+    TAP_IDLE = 0,
+    TAP_SEQUENCE,
+};
 
 static void tilt_task(void *arg)
 {
@@ -65,13 +78,13 @@ static void tilt_task(void *arg)
     float gravity_y = 0.0f;
     float gravity_z = 1.0f;
     bool gravity_primed = false;
-    int shake_swings = 0;
-    int64_t shake_start_us = 0;
-    int64_t last_peak_us = 0;
-    float shake_prev1 = 0.0f;
-    float shake_prev2 = 0.0f;
-    bool shake_primed = false;
-    int64_t cooldown_until_us = esp_timer_get_time() + 3000000;
+    int tap_state = TAP_IDLE;
+    int tap_count = 0;
+    int64_t tap_start_us = 0;
+    int64_t tap_last_us = 0;
+    float tap_peaks[3] = {0.0f, 0.0f, 0.0f};
+    int64_t cooldown_until_us = esp_timer_get_time() + 1500000;
+    int64_t last_motion_us = esp_timer_get_time();
     for (;;) {
         float ax = 0.0f;
         float ay = 0.0f;
@@ -99,9 +112,9 @@ static void tilt_task(void *arg)
                 gravity_z = az;
                 gravity_primed = true;
             } else {
-                gravity_x += (ax - gravity_x) * SHAKE_GRAVITY_ALPHA;
-                gravity_y += (ay - gravity_y) * SHAKE_GRAVITY_ALPHA;
-                gravity_z += (az - gravity_z) * SHAKE_GRAVITY_ALPHA;
+                gravity_x += (ax - gravity_x) * TAP_GRAVITY_ALPHA;
+                gravity_y += (ay - gravity_y) * TAP_GRAVITY_ALPHA;
+                gravity_z += (az - gravity_z) * TAP_GRAVITY_ALPHA;
             }
             const float lx = ax - gravity_x;
             const float ly = ay - gravity_y;
@@ -109,34 +122,55 @@ static void tilt_task(void *arg)
             const float swing = sqrtf(lx * lx + ly * ly + lz * lz);
 
             const int64_t now = esp_timer_get_time();
-            const bool peak = shake_primed && shake_prev1 > shake_prev2 &&
-                              shake_prev1 >= swing && shake_prev1 >= SHAKE_PEAK_G;
-            if (peak && now >= cooldown_until_us && now - last_peak_us >= SHAKE_MIN_GAP_US) {
-                last_peak_us = now;
-                if (shake_swings == 0 || now - shake_start_us > SHAKE_WINDOW_US) {
-                    shake_swings = 0;
-                    shake_start_us = now;
+            const int64_t quiet_for_us = now - last_motion_us;
+            const bool impulse = swing >= TAP_PEAK_G && fabsf(lz) >= TAP_Z_SHARE * swing;
+            if (swing >= TAP_QUIET_G) {
+                last_motion_us = now;
+            }
+            if (tap_state == TAP_IDLE) {
+                if (impulse && quiet_for_us >= TAP_QUIET_BEFORE_US &&
+                    now >= cooldown_until_us) {
+                    tap_state = TAP_SEQUENCE;
+                    tap_count = 1;
+                    tap_start_us = now;
+                    tap_last_us = now;
+                    tap_peaks[0] = swing;
+                    ESP_LOGI(TAG, "tap 1 (%.2f g)", swing);
                 }
-                ++shake_swings;
-                if (shake_swings == 1) {
-                    ESP_LOGI(TAG, "shake gesture (peak %.2f g)", shake_prev1);
-                } else {
-                    ESP_LOGI(TAG, "shake swing %d/%d (%.2f g)", shake_swings, SHAKE_SWINGS,
-                             shake_prev1);
-                }
-                if (shake_swings >= SHAKE_SWINGS) {
-                    shake_swings = 0;
-                    cooldown_until_us = now + SHAKE_COOLDOWN_US;
-                    app_rhythm_handle_t rhythm = s_shake_target;
+            } else {
+                const int64_t since_tap_us = now - tap_last_us;
+                if (tap_count < 3 && impulse && quiet_for_us >= TAP_QUIET_BETWEEN_US &&
+                    since_tap_us >= TAP_MIN_GAP_US && since_tap_us <= TAP_MAX_GAP_US) {
+                    tap_peaks[tap_count] = swing;
+                    ++tap_count;
+                    tap_last_us = now;
+                    ESP_LOGI(TAG, "tap %d (%.2f g, %u ms)", tap_count, swing,
+                             (unsigned)(since_tap_us / 1000));
+                } else if (tap_count >= 2 && quiet_for_us >= TAP_SEQUENCE_END_US) {
+                    tap_state = TAP_IDLE;
+                    cooldown_until_us = now + TAP_COOLDOWN_US;
+                    app_rhythm_handle_t rhythm = s_gesture_target;
                     if (rhythm != NULL) {
-                        app_rhythm_shake(rhythm);
-                        ESP_LOGI(TAG, "shake detected (%.2f g)", shake_prev1);
+                        if (tap_count >= 3) {
+                            app_rhythm_gesture_prev(rhythm);
+                            ESP_LOGI(TAG, "triple tap -> prev (%.2f/%.2f/%.2f g, %u ms)",
+                                     tap_peaks[0], tap_peaks[1], tap_peaks[2],
+                                     (unsigned)((tap_last_us - tap_start_us) / 1000));
+                        } else {
+                            app_rhythm_gesture_next(rhythm);
+                            ESP_LOGI(TAG, "double tap -> next (%.2f/%.2f g, %u ms)",
+                                     tap_peaks[0], tap_peaks[1],
+                                     (unsigned)((tap_last_us - tap_start_us) / 1000));
+                        }
                     }
+                } else if (tap_count == 1 && since_tap_us > TAP_MAX_GAP_US) {
+                    tap_state = TAP_IDLE;
+                    ESP_LOGI(TAG, "tap 1 timed out (no second tap)");
+                } else if (tap_count >= 2 && since_tap_us > TAP_STALE_US) {
+                    tap_state = TAP_IDLE;
+                    ESP_LOGI(TAG, "tap sequence cancelled (motion)");
                 }
             }
-            shake_prev2 = shake_prev1;
-            shake_prev1 = swing;
-            shake_primed = true;
         } else {
             s_tilt_valid = false;
         }
@@ -242,6 +276,7 @@ static bool player_read(app_rhythm_media_t *out)
     media_text(&media, title, artist);
     *out = (app_rhythm_media_t) {
         .connected = media.connected,
+        .wifi_connected = app_cover_wifi_connected(),
         .playing = media.playing,
         .duration_ms = media.duration_ms,
         .position_ms = media.position_ms,
@@ -347,7 +382,7 @@ void app_main(void)
         app_rhythm_create(application.ui, app_audio_spectrum, NULL, &application.rhythm));
     if (application.rhythm) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(app_rhythm_set_player(application.rhythm, &player));
-        s_shake_target = application.rhythm;
+        s_gesture_target = application.rhythm;
         if (app_cover_start(cover_ready, NULL) != ESP_OK) {
             ESP_LOGW(TAG, "album art unavailable; gradient cover stays");
         }
@@ -355,7 +390,8 @@ void app_main(void)
     ESP_LOGI(TAG, "composition: field up");
 
     /* The IMU is optional: without it the fan simply stays where it started. */
-    const bsp_imu_config_t imu_config = BSP_IMU_CONFIG_DEFAULT();
+    bsp_imu_config_t imu_config = BSP_IMU_CONFIG_DEFAULT();
+    imu_config.accel_odr = BMI2_ACC_ODR_200HZ;
     esp_err_t imu_err = bsp_imu_init();
     ESP_LOGI(TAG, "composition: imu init (%s)", esp_err_to_name(imu_err));
     if (imu_err == ESP_OK) {

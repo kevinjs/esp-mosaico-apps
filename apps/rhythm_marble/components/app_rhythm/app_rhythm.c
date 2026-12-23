@@ -317,6 +317,8 @@ struct app_rhythm {
     int8_t btn_lit_drawn;
     int volume_pending;     /* percent waiting for its codec write, -1 for none */
     uint8_t volume_drawn;
+    bool wifi_drawn;        /* card status icon state currently painted */
+    bool bt_drawn;
     /* Player string rings: energy per string (low/mid/high) and two harmonic
      * phases per string, advanced on the tick clock. */
     float string_energy[APP_RHYTHM_STRINGS];
@@ -370,7 +372,7 @@ struct app_rhythm {
     char status_shown[24];
     char title_shown[APP_RHYTHM_TEXT_BYTES];
     char artist_shown[APP_RHYTHM_TEXT_BYTES];
-    volatile bool shake_pending;
+    volatile int8_t gesture_pending; /* 0 none, 1 next, -1 previous */
     bool touch_active;
     uint8_t touch_mode;
     float swipe_x0;
@@ -1220,6 +1222,89 @@ static void draw_triangle(canvas_clip_t *clip, float ax, float ay, float bx, flo
             blend_pixel(clip, x, y, color, edge >= 1.0f ? 256u : (uint32_t)(edge * 256.0f));
         }
     }
+}
+
+/* One anti-aliased circular arc with round caps, for the status icons on the
+ * volume card. Angles are radians in y-down screen space with 0 <= a0 < a1 and
+ * a1 <= 2*pi. Coverage is the distance to the arc centreline, clamped to the
+ * nearest endpoint outside the angular span. */
+static void draw_arc(canvas_clip_t *clip, float cx, float cy, float radius, float a0, float a1,
+                     float half_width, uint16_t color)
+{
+    const float outer = radius + half_width + 1.0f;
+    int min_x = (int)floorf(cx - outer);
+    int max_x = (int)ceilf(cx + outer);
+    int min_y = (int)floorf(cy - outer);
+    int max_y = (int)ceilf(cy + outer);
+    if (min_x < clip_left(clip)) {
+        min_x = clip_left(clip);
+    }
+    if (min_y < clip_top(clip)) {
+        min_y = clip_top(clip);
+    }
+    if (max_x > clip_right(clip) - 1) {
+        max_x = clip_right(clip) - 1;
+    }
+    if (max_y > clip_bottom(clip) - 1) {
+        max_y = clip_bottom(clip) - 1;
+    }
+    const float ex0 = cx + radius * cosf(a0);
+    const float ey0 = cy + radius * sinf(a0);
+    const float ex1 = cx + radius * cosf(a1);
+    const float ey1 = cy + radius * sinf(a1);
+    for (int y = min_y; y <= max_y; ++y) {
+        const float py = (float)y + 0.5f;
+        for (int x = min_x; x <= max_x; ++x) {
+            const float px = (float)x + 0.5f;
+            const float dx = px - cx;
+            const float dy = py - cy;
+            float angle = atan2f(dy, dx);
+            if (angle < 0.0f) {
+                angle += 6.28318530718f;
+            }
+            float distance;
+            if (angle >= a0 && angle <= a1) {
+                distance = fabsf(sqrtf(dx * dx + dy * dy) - radius);
+            } else {
+                const float d0 = (px - ex0) * (px - ex0) + (py - ey0) * (py - ey0);
+                const float d1 = (px - ex1) * (px - ex1) + (py - ey1) * (py - ey1);
+                distance = sqrtf(d0 < d1 ? d0 : d1);
+            }
+            const float coverage = half_width + 0.5f - distance;
+            if (coverage <= 0.0f) {
+                continue;
+            }
+            blend_pixel(clip, x, y, color,
+                        coverage >= 1.0f ? 256u : (uint32_t)(coverage * 256.0f));
+        }
+    }
+}
+
+/* Wi-Fi status icon: a dot with three arcs opening upward, all centred on the
+ * dot so the arcs sweep around the same point like the standard glyph. */
+static void draw_wifi_icon(canvas_clip_t *clip, float cx, float cy, uint16_t color)
+{
+    const float up = 4.71238898f; /* 270 degrees: straight up in y-down space */
+    const float span = 0.90f;     /* ~52 degrees each side of up */
+    const float half_w = 1.35f;
+    draw_disc(clip, cx, cy, 2.0f, color);
+    draw_arc(clip, cx, cy, 5.2f, up - span, up + span, half_w, color);
+    draw_arc(clip, cx, cy, 9.4f, up - span, up + span, half_w, color);
+    draw_arc(clip, cx, cy, 13.6f, up - span, up + span, half_w, color);
+}
+
+/* Bluetooth status icon: the familiar rune of a vertical stroke, two crossing
+ * strokes and the two right-hand diagonals back to the top and bottom tips. */
+static void draw_bt_icon(canvas_clip_t *clip, float cx, float cy, uint16_t color)
+{
+    const float h = 8.8f;
+    const float w = 4.8f;
+    const float hw = 1.25f;
+    draw_capsule(clip, cx, cy - h, cx, cy + h, hw, color);
+    draw_capsule(clip, cx - w, cy - h * 0.55f, cx + w, cy + h * 0.55f, hw, color);
+    draw_capsule(clip, cx + w, cy - h * 0.55f, cx - w, cy + h * 0.55f, hw, color);
+    draw_capsule(clip, cx, cy - h, cx + w, cy - h * 0.55f, hw, color);
+    draw_capsule(clip, cx, cy + h, cx + w, cy + h * 0.55f, hw, color);
 }
 
 /* The player page: its ring, progress arc, string rings and controls. All of it
@@ -2252,12 +2337,16 @@ static void draw_player(canvas_clip_t *clip, const struct app_rhythm *state)
 }
 
 /* The volume card, opened by pulling down from the top edge: a rounded panel that
- * carries a speaker glyph and the volume slider. It is drawn over either page. */
-static void draw_card(canvas_clip_t *clip, int volume)
+ * carries the Wi-Fi and Bluetooth status icons across the top, then a speaker
+ * glyph and the volume slider. It is drawn over either page. */
+static void draw_card(canvas_clip_t *clip, int volume, bool wifi_on, bool bt_on)
 {
     const uint16_t ink = rgb(126, 152, 172);
+    const uint16_t off = rgb(60, 78, 94);
     draw_box(clip, APP_RHYTHM_CARD_X0, APP_RHYTHM_CARD_Y0, APP_RHYTHM_CARD_X1,
              APP_RHYTHM_CARD_Y1, APP_RHYTHM_CARD_R, rgb(15, 21, 29), rgb(39, 55, 70));
+    draw_wifi_icon(clip, 225.5f, 58.0f, wifi_on ? rgb(25, 211, 255) : off);
+    draw_bt_icon(clip, 259.5f, 53.0f, bt_on ? rgb(132, 110, 255) : off);
     draw_box(clip, 138.0f, 73.0f, 148.0f, 83.0f, 1.0f, ink, ink);
     draw_triangle(clip, 148.0f, 73.0f, 148.0f, 83.0f, 158.0f, 88.0f, ink);
     draw_triangle(clip, 148.0f, 73.0f, 158.0f, 88.0f, 158.0f, 68.0f, ink);
@@ -2361,7 +2450,7 @@ static void canvas_draw(const esp_gsp_canvas_surface_t *surface, void *user_ctx)
         draw_miss_fx(&clip, state);
     }
     if (state->card_drawn) {
-        draw_card(&clip, state->volume_drawn);
+        draw_card(&clip, state->volume_drawn, state->wifi_drawn, state->bt_drawn);
     }
 }
 
@@ -2944,7 +3033,7 @@ static void media_refresh(struct app_rhythm *state, int64_t now_us)
     state->media_poll_us = now_us;
     if (state->player && state->player->read) {
         app_rhythm_media_t media;
-        if (state->player->read(&media) && media.connected) {
+        if (state->player->read(&media)) {
             /* A volume this device just set is ahead of the phone's echo by a poll or two,
              * and taking the echo would pull the knob back under the finger. */
             const uint8_t local = state->media.volume;
@@ -3160,6 +3249,14 @@ static void player_sync(struct app_rhythm *state, int64_t now_us, float dt)
     if (state->card_open != state->card_drawn) {
         state->card_drawn = state->card_open;
         state->volume_drawn = media->volume;
+        state->wifi_drawn = media->wifi_connected;
+        state->bt_drawn = media->connected;
+        invalidate(state, card_rect());
+    } else if (state->card_drawn &&
+               (media->wifi_connected != state->wifi_drawn ||
+                media->connected != state->bt_drawn)) {
+        state->wifi_drawn = media->wifi_connected;
+        state->bt_drawn = media->connected;
         invalidate(state, card_rect());
     }
 
@@ -3215,17 +3312,20 @@ static void player_sync(struct app_rhythm *state, int64_t now_us, float dt)
 static void rhythm_tick(esp_gsp_handle_t ui, void *ctx)
 {
     struct app_rhythm *state = ctx;
-    if (state->shake_pending) {
-        state->shake_pending = false;
-        /* Shake-to-next only belongs to the player page. The game is steered by
-         * tilting the device, and a quick catch swing has the same two-peak
-         * acceleration signature as a shake, so acting on it while the game is
-         * on screen skipped tracks mid-rally. A shake on the game page is
-         * dropped rather than queued: it must not skip a track later either. */
-        if (state->page_player && state->media.connected && state->player &&
-            state->player->next) {
-            state->player->next();
-            ESP_LOGI(TAG, "transport next (shake)");
+    if (state->gesture_pending != 0) {
+        const int8_t gesture = state->gesture_pending;
+        state->gesture_pending = 0;
+        /* Tap gestures only belong to the player page: the game page is steered
+         * by tilting the device, and an accidental tap while playing must not
+         * change the song mid-rally. */
+        if (state->page_player && state->media.connected && state->player) {
+            if (gesture > 0 && state->player->next) {
+                state->player->next();
+                ESP_LOGI(TAG, "transport next (gesture)");
+            } else if (gesture < 0 && state->player->prev) {
+                state->player->prev();
+                ESP_LOGI(TAG, "transport prev (gesture)");
+            }
         }
     }
     /* The timer runs on the render task, which can miss periods while a frame is
@@ -3562,10 +3662,17 @@ esp_gsp_err_t app_rhythm_set_player(app_rhythm_handle_t handle,
     return ESP_GSP_OK;
 }
 
-void app_rhythm_shake(app_rhythm_handle_t handle)
+void app_rhythm_gesture_next(app_rhythm_handle_t handle)
 {
     if (handle != NULL) {
-        handle->shake_pending = true;
+        handle->gesture_pending = 1;
+    }
+}
+
+void app_rhythm_gesture_prev(app_rhythm_handle_t handle)
+{
+    if (handle != NULL) {
+        handle->gesture_pending = -1;
     }
 }
 

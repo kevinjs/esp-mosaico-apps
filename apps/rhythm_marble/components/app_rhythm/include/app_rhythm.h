@@ -29,6 +29,7 @@ typedef struct app_rhythm *app_rhythm_handle_t;
  * renderer never has to know what is playing music. */
 typedef struct {
     bool connected;   /*!< A phone is linked; the strip dims its transport row when not */
+    bool wifi_connected; /*!< Device Wi-Fi link (album art) is up */
     bool playing;
     uint32_t duration_ms;
     uint32_t position_ms;  /*!< Sample taken at position_us */
@@ -77,11 +78,15 @@ esp_gsp_err_t app_rhythm_set_tilt(app_rhythm_handle_t handle, app_rhythm_tilt_fn
 esp_gsp_err_t app_rhythm_set_player(app_rhythm_handle_t handle,
                                    const app_rhythm_player_t *player);
 
-/** Reports a shake gesture from the accelerometer task. The next tick asks the
- * player for the next track, but only while the player page is up: the game
- * page uses tilt as its control, so shaking there is ignored. Safe from any
- * task. */
-void app_rhythm_shake(app_rhythm_handle_t handle);
+/** Reports a next-track gesture (double tap on the device back) from the
+ * accelerometer task. The next tick asks the player for the next track, but
+ * only while the player page is up: the game page is controlled by tilting the
+ * device, so taps there are ignored. Safe from any task. */
+void app_rhythm_gesture_next(app_rhythm_handle_t handle);
+
+/** Reports a previous-track gesture (triple tap on the device back). Same page
+ * rule and task safety as app_rhythm_gesture_next(). */
+void app_rhythm_gesture_prev(app_rhythm_handle_t handle);
 
 /** Size (width and height) of the square RGB565 cover art the player draws in
  * the centre of the disc. */

@@ -44,17 +44,22 @@ static const char *TAG = "app.cover";
 #define COVER_DECODE_MAX (1024 * 1024)
 #define COVER_HTTP_TIMEOUT_MS 8000
 #define COVER_WIFI_TIMEOUT_MS 12000
+#define COVER_WIFI_RECONNECT_US (2000LL * 1000)
+#define COVER_WIFI_CONNECT_MIN_US (3000LL * 1000)
 /* Wi-Fi driver allocations go through MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA even
  * when Wi-Fi/LWIP prefer PSRAM; internal free without DMA is mostly LP RAM
  * that Wi-Fi cannot use. Keep a DMA-capable headroom before starting it. */
 #define COVER_DMA_CAPS (MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 #define COVER_WIFI_MIN_DMA (24 * 1024)
 #define COVER_TIME_MIN 1700000000
-#define COVER_WIFI_RETRY_US (30LL * 1000 * 1000)
+/* Failed lookups are retried for the same track after this pause; the link
+ * and the cover task keep running so the retry usually succeeds. */
+#define COVER_RETRY_US (10LL * 1000 * 1000)
 /* Bringing Wi-Fi up while A2DP is still filling its first buffers stalls the
  * shared radio and the I2S feed (measured: ~240 ms write stall, ~150 ms late
  * feed right after STREAMING starts), which the speaker plays as a burst of
- * noise. Let the stream run on its own for a few seconds first. */
+ * noise. The task brings Wi-Fi up at start-up before the phone streams; this
+ * bound only applies if a stream is already active at that moment. */
 #define COVER_BT_SETTLE_US (6LL * 1000 * 1000)
 
 #define COVER_BIT_CONNECTED (1u << 0)
@@ -72,11 +77,14 @@ static struct {
 } s_req;
 static volatile bool s_req_pending;
 static uint32_t s_last_requested_id;
+static uint32_t s_retry_track_id;
+static int64_t s_retry_at_us;
 static EventGroupHandle_t s_wifi_events;
 static bool s_wifi_ready;
-static bool s_wifi_attempted;
+static bool s_wifi_started_once;
+static bool s_wifi_disabled;
 static bool s_sntp_started;
-static int64_t s_wifi_retry_at_us;
+static volatile int64_t s_wifi_next_connect_us;
 static uint16_t *s_cover_work;
 
 static void cover_lock(void)
@@ -110,6 +118,14 @@ static void cover_log_heap(const char *when)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 }
 
+bool app_cover_wifi_connected(void)
+{
+    if (s_wifi_events == NULL) {
+        return false;
+    }
+    return (xEventGroupGetBits(s_wifi_events) & COVER_BIT_CONNECTED) != 0;
+}
+
 void app_cover_notify(uint32_t track_id, const char *title, const char *artist)
 {
     if (s_task == NULL || track_id == 0 || title == NULL || title[0] == '\0') {
@@ -122,6 +138,10 @@ void app_cover_notify(uint32_t track_id, const char *title, const char *artist)
         return; /* a notification is already in flight; the next poll catches up */
     }
     if (track_id == s_last_requested_id) {
+        xSemaphoreGive(s_req_lock);
+        return;
+    }
+    if (track_id == s_retry_track_id && esp_timer_get_time() < s_retry_at_us) {
         xSemaphoreGive(s_req_lock);
         return;
     }
@@ -142,22 +162,53 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     (void)arg;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
+        s_wifi_next_connect_us = esp_timer_get_time() + COVER_WIFI_CONNECT_MIN_US;
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *event =
+            (const wifi_event_sta_disconnected_t *)data;
         if (s_wifi_events != NULL) {
             xEventGroupClearBits(s_wifi_events, COVER_BIT_CONNECTED);
         }
+        /* The driver does not reconnect on its own after an established link
+         * drops. The cover task polls the keepalive and asks again shortly. */
+        s_wifi_next_connect_us = esp_timer_get_time() + COVER_WIFI_RECONNECT_US;
+        ESP_LOGW(TAG, "wifi disconnected (reason %d); retrying",
+                 event != NULL ? (int)event->reason : -1);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *event = (const ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "wifi connected " IPSTR, IP2STR(&event->ip_info.ip));
+        s_wifi_next_connect_us = 0;
         if (s_wifi_events != NULL) {
             xEventGroupSetBits(s_wifi_events, COVER_BIT_CONNECTED);
         }
     }
 }
 
+/* Asks the station to (re)connect, throttled so a missing AP does not spin
+ * the radio while A2DP is streaming. */
+static void cover_wifi_request_connect(void)
+{
+    if (!s_wifi_ready || s_wifi_events == NULL) {
+        return;
+    }
+    if ((xEventGroupGetBits(s_wifi_events) & COVER_BIT_CONNECTED) != 0) {
+        return;
+    }
+    const int64_t now = esp_timer_get_time();
+    if (now < s_wifi_next_connect_us) {
+        return;
+    }
+    s_wifi_next_connect_us = now + COVER_WIFI_CONNECT_MIN_US;
+    const esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGD(TAG, "wifi connect request: %s", esp_err_to_name(err));
+    }
+}
+
 /* Delays the first Wi-Fi bring-up until the phone's stream has been running
  * for a few seconds, so driver init and radio calibration do not collide with
- * the first A2DP blocks. */
+ * the first A2DP blocks. Start-up normally runs before any phone connects,
+ * so this returns immediately. */
 static void cover_wait_for_bt_settle(void)
 {
     if (!app_audio_bt_active()) {
@@ -171,13 +222,18 @@ static void cover_wait_for_bt_settle(void)
     }
 }
 
-static bool cover_wifi_connect(void)
+/* Brings the Wi-Fi driver up once. Once started it stays up for the life of
+ * the app: the keepalive reconnects it after an AP drop, and each lookup waits
+ * for the link instead of paying the init cost in the middle of a stream. */
+static bool cover_wifi_init(void)
 {
-    const int64_t now = esp_timer_get_time();
-    if (now < s_wifi_retry_at_us) {
+    if (s_wifi_ready) {
+        return true;
+    }
+    if (s_wifi_disabled) {
         return false;
     }
-    if (!s_wifi_attempted) {
+    if (!s_wifi_started_once) {
         cover_wait_for_bt_settle();
     }
     if (s_wifi_events == NULL) {
@@ -189,114 +245,100 @@ static bool cover_wifi_connect(void)
 
     esp_err_t err;
     bool wifi_inited = false;
-    if (!s_wifi_attempted) {
-        app_config_wifi_t creds;
-        err = app_config_load_wifi(&creds);
-        if (err != ESP_OK) {
-            ESP_LOGI(TAG, "wifi not configured (%s); album art disabled", esp_err_to_name(err));
-            s_wifi_retry_at_us = INT64_MAX;
-            return false;
-        }
-        const size_t dma_free = heap_caps_get_free_size(COVER_DMA_CAPS);
-        cover_log_heap("wifi pre-init");
-        if (dma_free < COVER_WIFI_MIN_DMA) {
-            ESP_LOGW(TAG, "dma heap %u B too small for Wi-Fi; album art disabled until reboot",
-                     (unsigned)dma_free);
-            mbedtls_platform_zeroize(&creds, sizeof(creds));
-            s_wifi_retry_at_us = INT64_MAX;
-            return false;
-        }
-        s_wifi_attempted = true;
-
-        err = esp_netif_init();
-        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(TAG, "netif init failed: %s", esp_err_to_name(err));
-            mbedtls_platform_zeroize(&creds, sizeof(creds));
-            goto fail;
-        }
-        err = esp_event_loop_create_default();
-        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(TAG, "event loop failed: %s", esp_err_to_name(err));
-            mbedtls_platform_zeroize(&creds, sizeof(creds));
-            goto fail;
-        }
-        if (esp_netif_get_handle_from_ifkey("WIFI_STA_DEF") == NULL) {
-            esp_netif_create_default_wifi_sta();
-        }
-        /* The driver's stock 16/16/32 buffers were sized for throughput and
-         * overflow the little DMA-capable RAM left beside A2DP. Album-art
-         * lookup only moves a few hundred KB, so trim every queue and turn
-         * aggregation off. */
-        wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
-        init_cfg.static_rx_buf_num = 4;
-        init_cfg.dynamic_rx_buf_num = 8;
-        init_cfg.static_tx_buf_num = 4;
-        init_cfg.dynamic_tx_buf_num = 8;
-        init_cfg.cache_tx_buf_num = 4;
-        init_cfg.rx_ba_win = 4;
-        init_cfg.ampdu_rx_enable = 0;
-        init_cfg.ampdu_tx_enable = 0;
-        init_cfg.amsdu_tx_enable = 0;
-        init_cfg.mgmt_sbuf_num = 6;
-        init_cfg.csi_enable = 0;
-        init_cfg.sta_disconnected_pm = false;
-        cover_log_heap("wifi before init");
-        err = esp_wifi_init(&init_cfg);
-        if (err == ESP_OK) {
-            wifi_inited = true;
-        }
-        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(TAG, "wifi init failed: %s", esp_err_to_name(err));
-            mbedtls_platform_zeroize(&creds, sizeof(creds));
-            goto fail;
-        }
-        err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                                  wifi_event_handler, NULL, NULL);
-        if (err == ESP_OK) {
-            err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
-                                                      wifi_event_handler, NULL, NULL);
-        }
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "wifi handler failed: %s", esp_err_to_name(err));
-            mbedtls_platform_zeroize(&creds, sizeof(creds));
-            goto fail;
-        }
-        wifi_config_t cfg = {0};
-        strlcpy((char *)cfg.sta.ssid, creds.ssid, sizeof(cfg.sta.ssid));
-        strlcpy((char *)cfg.sta.password, creds.password, sizeof(cfg.sta.password));
-        cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    app_config_wifi_t creds;
+    err = app_config_load_wifi(&creds);
+    if (err != ESP_OK) {
+        ESP_LOGI(TAG, "wifi not configured (%s); album art disabled", esp_err_to_name(err));
+        s_wifi_disabled = true;
+        return false;
+    }
+    const size_t dma_free = heap_caps_get_free_size(COVER_DMA_CAPS);
+    cover_log_heap("wifi pre-init");
+    if (dma_free < COVER_WIFI_MIN_DMA) {
+        ESP_LOGW(TAG, "dma heap %u B too small for Wi-Fi; album art disabled until reboot",
+                 (unsigned)dma_free);
         mbedtls_platform_zeroize(&creds, sizeof(creds));
-        err = esp_wifi_set_mode(WIFI_MODE_STA);
-        if (err == ESP_OK) {
-            err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
-        }
-        mbedtls_platform_zeroize(&cfg, sizeof(cfg));
-        if (err == ESP_OK) {
-            err = esp_wifi_start();
-        }
-        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(TAG, "wifi start failed: %s", esp_err_to_name(err));
-            goto fail;
-        }
-        s_wifi_ready = true;
-        cover_log_heap("wifi started");
+        s_wifi_disabled = true;
+        return false;
     }
+    s_wifi_started_once = true;
 
-    if (!s_wifi_ready) {
-        return false;
+    err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "netif init failed: %s", esp_err_to_name(err));
+        mbedtls_platform_zeroize(&creds, sizeof(creds));
+        goto fail;
     }
-    const EventBits_t bits = xEventGroupGetBits(s_wifi_events);
-    if ((bits & COVER_BIT_CONNECTED) == 0) {
-        esp_wifi_connect();
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "event loop failed: %s", esp_err_to_name(err));
+        mbedtls_platform_zeroize(&creds, sizeof(creds));
+        goto fail;
     }
-    const EventBits_t got =
-        xEventGroupWaitBits(s_wifi_events, COVER_BIT_CONNECTED, pdFALSE, pdTRUE,
-                            pdMS_TO_TICKS(COVER_WIFI_TIMEOUT_MS));
-    if ((got & COVER_BIT_CONNECTED) == 0) {
-        ESP_LOGW(TAG, "wifi connect timed out; retry in 30 s");
-        s_wifi_retry_at_us = esp_timer_get_time() + COVER_WIFI_RETRY_US;
-        return false;
+    if (esp_netif_get_handle_from_ifkey("WIFI_STA_DEF") == NULL) {
+        esp_netif_create_default_wifi_sta();
     }
+    /* The driver's stock 16/16/32 buffers were sized for throughput and
+     * overflow the little DMA-capable RAM left beside A2DP. Album-art
+     * lookup only moves a few hundred KB, so trim every queue and turn
+     * aggregation off. */
+    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    init_cfg.static_rx_buf_num = 4;
+    init_cfg.dynamic_rx_buf_num = 8;
+    init_cfg.static_tx_buf_num = 4;
+    init_cfg.dynamic_tx_buf_num = 8;
+    init_cfg.cache_tx_buf_num = 4;
+    init_cfg.rx_ba_win = 4;
+    init_cfg.ampdu_rx_enable = 0;
+    init_cfg.ampdu_tx_enable = 0;
+    init_cfg.amsdu_tx_enable = 0;
+    init_cfg.mgmt_sbuf_num = 6;
+    init_cfg.csi_enable = 0;
+    init_cfg.sta_disconnected_pm = false;
+    cover_log_heap("wifi before init");
+    err = esp_wifi_init(&init_cfg);
+    if (err == ESP_OK) {
+        wifi_inited = true;
+    }
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "wifi init failed: %s", esp_err_to_name(err));
+        mbedtls_platform_zeroize(&creds, sizeof(creds));
+        goto fail;
+    }
+    err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                              wifi_event_handler, NULL, NULL);
+    if (err == ESP_OK) {
+        err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                                  wifi_event_handler, NULL, NULL);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi handler failed: %s", esp_err_to_name(err));
+        mbedtls_platform_zeroize(&creds, sizeof(creds));
+        goto fail;
+    }
+    wifi_config_t cfg = {0};
+    strlcpy((char *)cfg.sta.ssid, creds.ssid, sizeof(cfg.sta.ssid));
+    strlcpy((char *)cfg.sta.password, creds.password, sizeof(cfg.sta.password));
+    cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    mbedtls_platform_zeroize(&creds, sizeof(creds));
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err == ESP_OK) {
+        err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    }
+    mbedtls_platform_zeroize(&cfg, sizeof(cfg));
+    if (err == ESP_OK) {
+        err = esp_wifi_start();
+    }
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "wifi start failed: %s", esp_err_to_name(err));
+        goto fail;
+    }
+    /* The default station power save is kept: it yields the shared radio to
+     * A2DP between beacons. A dropped link is reconnected by the cover task's
+     * keepalive loop instead. */
+    s_wifi_ready = true;
+    cover_log_heap("wifi started");
+    ESP_LOGI(TAG, "wifi started");
     return true;
 
 fail:
@@ -307,11 +349,39 @@ fail:
         (void)esp_wifi_deinit();
     }
     s_wifi_ready = false;
-    s_wifi_attempted = false;
-    s_wifi_retry_at_us = INT64_MAX;
+    s_wifi_started_once = false;
+    s_wifi_disabled = true;
     ESP_LOGW(TAG, "album art disabled until reboot");
     cover_log_heap("wifi failed");
     return false;
+}
+
+static bool cover_wifi_connect(void)
+{
+    if (!cover_wifi_init()) {
+        return false;
+    }
+    const int64_t deadline_us =
+        esp_timer_get_time() + (int64_t)COVER_WIFI_TIMEOUT_MS * 1000;
+    for (;;) {
+        if ((xEventGroupGetBits(s_wifi_events) & COVER_BIT_CONNECTED) != 0) {
+            return true;
+        }
+        cover_wifi_request_connect();
+        const int64_t left_us = deadline_us - esp_timer_get_time();
+        if (left_us <= 0) {
+            ESP_LOGW(TAG, "wifi not connected yet; retrying in background");
+            return false;
+        }
+        TickType_t wait = pdMS_TO_TICKS(1000);
+        if (left_us < 1000000) {
+            wait = pdMS_TO_TICKS((left_us + 999) / 1000);
+        }
+        if ((xEventGroupWaitBits(s_wifi_events, COVER_BIT_CONNECTED, pdFALSE, pdTRUE,
+                                 wait) & COVER_BIT_CONNECTED) != 0) {
+            return true;
+        }
+    }
 }
 
 static void cover_wait_clock(void)
@@ -677,10 +747,10 @@ static bool cover_qq_lookup(const char *title, const char *artist, char *url, si
 
 /* ------------------------------ Task ------------------------------------- */
 
-static void cover_fetch(uint32_t track_id, const char *title, const char *artist)
+static bool cover_fetch(uint32_t track_id, const char *title, const char *artist)
 {
     if (!cover_wifi_connect()) {
-        return;
+        return false;
     }
     cover_wait_clock();
 
@@ -688,6 +758,7 @@ static void cover_fetch(uint32_t track_id, const char *title, const char *artist
     char *url = (char *)cover_alloc_psram(url_cap);
     uint8_t *json = cover_alloc_psram(COVER_SEARCH_MAX);
     uint8_t *jpg = cover_alloc_psram(COVER_JPEG_MAX);
+    bool published = false;
     if (url == NULL || json == NULL || jpg == NULL || s_cover_work == NULL) {
         ESP_LOGW(TAG, "out of PSRAM for cover fetch");
         goto done;
@@ -705,6 +776,7 @@ static void cover_fetch(uint32_t track_id, const char *title, const char *artist
     if (s_ready_cb != NULL) {
         s_ready_cb(track_id, s_cover_work, COVER_SIZE, s_ready_ctx);
     }
+    published = true;
     ESP_LOGI(TAG, "cover ready in %u ms (%u KB jpg)",
              (unsigned)((esp_timer_get_time() - t0) / 1000), (unsigned)(jpg_len / 1024));
 
@@ -718,6 +790,7 @@ done:
     if (jpg != NULL) {
         heap_caps_free(jpg);
     }
+    return published;
 }
 
 static void cover_task(void *arg)
@@ -727,8 +800,20 @@ static void cover_task(void *arg)
     char artist[COVER_REQUEST_BYTES];
     uint32_t track_id = 0;
 
+    /* Join Wi-Fi as soon as the app is up, before the phone starts streaming
+     * and long before the first cover lookup. Vibe Mode connects at boot the
+     * same way; doing it here keeps the driver/radio work out of the audio
+     * start-up and means a lookup only waits for an established link. */
+    if (cover_wifi_connect()) {
+        ESP_LOGI(TAG, "wifi ready before playback");
+    }
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)) == 0) {
+            /* Idle tick: bring the link back after an AP drop or a failed
+             * start-up attempt without waiting for the next track. */
+            cover_wifi_request_connect();
+            continue;
+        }
         for (;;) {
             cover_lock();
             if (!s_req_pending) {
@@ -741,7 +826,18 @@ static void cover_task(void *arg)
             snprintf(artist, sizeof(artist), "%s", s_req.artist);
             cover_unlock();
 
-            cover_fetch(track_id, title, artist);
+            const bool ok = cover_fetch(track_id, title, artist);
+            cover_lock();
+            if (ok) {
+                s_retry_track_id = 0;
+            } else {
+                /* Let a later poll queue the same track again once the Wi-Fi
+                 * link or the metadata service has had time to recover. */
+                s_retry_track_id = track_id;
+                s_retry_at_us = esp_timer_get_time() + COVER_RETRY_US;
+                s_last_requested_id = 0;
+            }
+            cover_unlock();
             /* Give the render task time to consume the published cover before
              * the work buffer can be reused by a later track. */
             vTaskDelay(pdMS_TO_TICKS(50));

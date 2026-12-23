@@ -24,6 +24,10 @@ esp_err_t app_cover_start(app_cover_ready_cb_t ready_cb, void *ctx);
  * to call from the render task. Duplicate track ids are ignored. */
 void app_cover_notify(uint32_t track_id, const char *title, const char *artist);
 
+/** True while the cover task's Wi-Fi station is associated and has an IP.
+ * Cheap and non-blocking, safe from any task. */
+bool app_cover_wifi_connected(void);
+
 #ifdef __cplusplus
 }
 #endif
